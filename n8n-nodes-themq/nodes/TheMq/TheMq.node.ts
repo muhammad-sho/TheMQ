@@ -6,7 +6,11 @@ import type {
   INodeType,
   INodeTypeDescription,
 } from "n8n-workflow";
-import { NodeConnectionTypes, NodeOperationError } from "n8n-workflow";
+import {
+  ManualExecutionCancelledError,
+  NodeConnectionTypes,
+  NodeOperationError,
+} from "n8n-workflow";
 import { apiCodeOf, describeApiError, errorMessage } from "../shared/errors.js";
 import {
   messageActionPath,
@@ -142,6 +146,37 @@ export class TheMq implements INodeType {
         description: "Wait this long before the message becomes available (0 = immediately)",
       },
       {
+        displayName: "If the Message Is Processing",
+        name: "processingAction",
+        type: "options",
+        default: "skip",
+        displayOptions: { show: { operation: ["delete"] } },
+        options: [
+          {
+            name: "Skip",
+            value: "skip",
+            description: "Leave the processing message untouched.",
+            action: "Skip a processing message",
+          },
+          {
+            name: "Cancel Workflow and Acknowledge",
+            value: "cancel_ack",
+            description:
+              "Acknowledge the processing message and stop this workflow execution; the message is not requeued.",
+            action: "Cancel and acknowledge",
+          },
+          {
+            name: "Cancel Workflow and Requeue",
+            value: "cancel_requeue",
+            description:
+              "Put the processing message back on the queue and stop this workflow execution.",
+            action: "Cancel and requeue",
+          },
+        ],
+        description:
+          "What to do when the message is leased to a consumer. Cancel options stop the current n8n execution and all downstream nodes.",
+      },
+      {
         displayName: "Options",
         name: "options",
         type: "collection",
@@ -216,7 +251,7 @@ export class TheMq implements INodeType {
           // Resolve a waiting trigger fast (best-effort: the HTTP
           // acknowledgement above already settled).
           try {
-            this.sendResponse({ ...items[i]?.json, acked: true });
+            await this.sendResponse({ ...items[i]?.json, acked: true });
           } catch {
             // ignore — standalone acknowledgement already succeeded
           }
@@ -266,19 +301,70 @@ export class TheMq implements INodeType {
             returnData.push({ json: ensured });
           }
         } else if (operation === "delete") {
-          await request.call(this, "DELETE", messagePath(queue, messageId), undefined, {
-            itemIndex: i,
-            operation,
-            queue,
-            messageId,
-          });
-          returnData.push({ json: { queue, messageId, deleted: true } });
+          const processingAction = strParam(
+            this.getNodeParameter("processingAction", i, "skip"),
+            "skip",
+          );
+          const requestContext = { itemIndex: i, operation, queue, messageId };
+          try {
+            await request.call(
+              this,
+              "DELETE",
+              messagePath(queue, messageId),
+              undefined,
+              requestContext,
+            );
+            returnData.push({ json: { queue, messageId, deleted: true } });
+          } catch (deleteError) {
+            // TheMQ only deletes waiting messages. A leased message answers
+            // with CONFLICT, so settle it according to the user's choice.
+            if (apiCodeOf(deleteError) !== "CONFLICT") throw deleteError;
+
+            if (processingAction === "skip") {
+              returnData.push({
+                json: {
+                  queue,
+                  messageId,
+                  deleted: false,
+                  skipped: true,
+                  state: "unacked",
+                },
+                pairedItem: { item: i },
+              });
+              continue;
+            }
+
+            if (processingAction === "cancel_ack") {
+              await request.call(
+                this,
+                "POST",
+                messageActionPath(queue, messageId, "ack"),
+                undefined,
+                { ...requestContext, operation: "ack" },
+              );
+            } else {
+              await request.call(
+                this,
+                "POST",
+                messageActionPath(queue, messageId, "requeue"),
+                {},
+                { ...requestContext, operation: "requeue" },
+              );
+            }
+
+            // Stop this execution and every downstream node. The message is
+            // already settled above, so no further TheMQ call is needed.
+            throw new ManualExecutionCancelledError(this.getExecutionId() ?? "unknown");
+          }
         } else {
           throw new NodeOperationError(this.getNode(), `Unknown operation "${operation}".`, {
             itemIndex: i,
           });
         }
       } catch (error) {
+        // Cancellation must always stop the execution, even when the node is
+        // configured to continue on failure.
+        if (error instanceof ManualExecutionCancelledError) throw error;
         if (this.continueOnFail()) {
           returnData.push({
             json: { error: errorMessage(error) },

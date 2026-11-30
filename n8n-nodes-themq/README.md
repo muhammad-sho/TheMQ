@@ -196,8 +196,17 @@ are left in place unless **Options** carry replacement **Message Data** or a
 item carrying the payload). A Delay of `0` releases a waiting delayed message
 immediately. Empty options requeue with the original details.
 
-**Delete Message** only affects waiting messages; use **Acknowledge** for
-messages that were already delivered.
+**Delete Message** removes waiting messages. When the message is already leased
+(processing), **If the Message Is Processing** decides what happens:
+
+- **Skip** — leave it untouched and return `skipped: true`.
+- **Cancel Workflow and Acknowledge** — acknowledge the message, then stop the
+  current n8n execution so no downstream nodes run. The message is not requeued.
+- **Cancel Workflow and Requeue** — return the message to the queue, then stop
+  the current n8n execution.
+
+Cancellation always stops the execution, even when the node is set to continue
+on failure.
 
 ## Examples
 

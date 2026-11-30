@@ -1,7 +1,7 @@
 {
   "name": "n8n-nodes-themq",
   "version": "0.8.1",
-  "description": "Native n8n community nodes for TheMQ — a lightweight, Redis-backed queue/consumer message broker.",
+  "description": "Native n8n community nodes for TheMQ \u2014 a lightweight, Redis-backed queue/consumer message broker.",
   "keywords": [
     "n8n-community-node-package",
     "n8n",
@@ -21,14 +21,15 @@
   },
   "main": "dist/index.js",
   "scripts": {
-    "build": "tsc -p tsconfig.json && npm run copy:icons",
+    "build": "npm run clean && tsc -p tsconfig.json && npm run copy:icons",
     "copy:icons": "mkdir -p dist/nodes/TheMq dist/nodes/TheMqTrigger && cp nodes/TheMq/themq.png dist/nodes/TheMq/themq.png && cp nodes/TheMqTrigger/themq.png dist/nodes/TheMqTrigger/themq.png",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "npm run build && node --test tests/*.test.cjs",
     "lint": "eslint credentials nodes index.ts",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "prepublishOnly": "npm run build"
+    "prepublishOnly": "npm run build",
+    "clean": "rm -rf dist"
   },
   "files": [
     "dist"
