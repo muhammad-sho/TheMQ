@@ -146,6 +146,29 @@ export class TheMq implements INodeType {
         description: "Wait this long before the message becomes available (0 = immediately)",
       },
       {
+        displayName: "If the Message Does Not Exist",
+        name: "notExistAction",
+        type: "options",
+        default: "skip",
+        displayOptions: { show: { operation: ["delete"] } },
+        options: [
+          {
+            name: "Skip",
+            value: "skip",
+            description: "Return normally with skipped: true.",
+            action: "Skip a missing message",
+          },
+          {
+            name: "Error",
+            value: "error",
+            description: "Fail the node with a NOT_FOUND error.",
+            action: "Fail on a missing message",
+          },
+        ],
+        description:
+          "What to do when the message is already gone. Skipping keeps the workflow running.",
+      },
+      {
         displayName: "If the Message Is Processing",
         name: "processingAction",
         type: "options",
@@ -301,6 +324,10 @@ export class TheMq implements INodeType {
             returnData.push({ json: ensured });
           }
         } else if (operation === "delete") {
+          const notExistAction = strParam(
+            this.getNodeParameter("notExistAction", i, "skip"),
+            "skip",
+          );
           const processingAction = strParam(
             this.getNodeParameter("processingAction", i, "skip"),
             "skip",
@@ -316,9 +343,27 @@ export class TheMq implements INodeType {
             );
             returnData.push({ json: { queue, messageId, deleted: true } });
           } catch (deleteError) {
+            const errorCode = apiCodeOf(deleteError);
+
+            // The message may already be gone (settled or never published).
+            if (errorCode === "NOT_FOUND") {
+              if (notExistAction === "error") throw deleteError;
+              returnData.push({
+                json: {
+                  queue,
+                  messageId,
+                  deleted: false,
+                  skipped: true,
+                  state: "not_exist",
+                },
+                pairedItem: { item: i },
+              });
+              continue;
+            }
+
             // TheMQ only deletes waiting messages. A leased message answers
             // with CONFLICT, so settle it according to the user's choice.
-            if (apiCodeOf(deleteError) !== "CONFLICT") throw deleteError;
+            if (errorCode !== "CONFLICT") throw deleteError;
 
             if (processingAction === "skip") {
               returnData.push({

@@ -205,6 +205,10 @@ immediately. Empty options requeue with the original details.
 - **Cancel Workflow and Requeue** — return the message to the queue, then stop
   the current n8n execution.
 
+**If the Message Does Not Exist** defaults to **Skip**, returning
+`{"skipped": true, "state": "not_exist"}` instead of failing with a 404. Choose
+**Error** to keep the old NOT_FOUND behavior.
+
 Cancellation always stops the execution, even when the node is set to continue
 on failure.
 

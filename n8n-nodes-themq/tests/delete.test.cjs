@@ -28,6 +28,18 @@ function context(params, behavior = {}) {
           calls.push(request);
 
           if (request.method === "DELETE") {
+            if (behavior.notFound) {
+              const error = new Error("Not found");
+              error.response = {
+                data: {
+                  error: {
+                    code: "NOT_FOUND",
+                    message: "message 'msg' not found.",
+                  },
+                },
+              };
+              throw error;
+            }
             if (behavior.conflict) {
               const error = new Error("Conflict");
               error.response = {
@@ -66,6 +78,24 @@ test("deletes a waiting message", async () => {
 
   assert.equal(result[0][0].json.deleted, true);
   assert.ok(ctx.calls.some((call) => call.method === "DELETE"));
+});
+
+test("skips a missing message by default", async () => {
+  const ctx = context(base, { notFound: true });
+  const result = await new TheMq().execute.call(ctx);
+
+  assert.equal(result[0][0].json.deleted, false);
+  assert.equal(result[0][0].json.skipped, true);
+  assert.equal(result[0][0].json.state, "not_exist");
+});
+
+test("can fail on a missing message when configured", async () => {
+  const ctx = context({ ...base, notExistAction: "error" }, { notFound: true });
+
+  await assert.rejects(
+    () => new TheMq().execute.call(ctx),
+    (error) => error.message.includes("NOT_FOUND"),
+  );
 });
 
 test("skips a processing message when configured", async () => {
