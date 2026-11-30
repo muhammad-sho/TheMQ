@@ -251,7 +251,7 @@ export class TheMq implements INodeType {
           // Resolve a waiting trigger fast (best-effort: the HTTP
           // acknowledgement above already settled).
           try {
-            await this.sendResponse({ ...items[i]?.json, acked: true });
+            void this.sendResponse({ ...items[i]?.json, acked: true });
           } catch {
             // ignore — standalone acknowledgement already succeeded
           }

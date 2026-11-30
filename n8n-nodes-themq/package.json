@@ -1,7 +1,7 @@
 {
   "name": "n8n-nodes-themq",
-  "version": "0.8.1",
-  "description": "Native n8n community nodes for TheMQ \u2014 a lightweight, Redis-backed queue/consumer message broker.",
+  "version": "0.8.2",
+  "description": "Native n8n community nodes for TheMQ — a lightweight, Redis-backed queue/consumer message broker.",
   "keywords": [
     "n8n-community-node-package",
     "n8n",
