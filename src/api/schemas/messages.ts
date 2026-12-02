@@ -6,6 +6,8 @@ import {
   PREFETCH_MAX,
   TTL_MAX_MS,
   WAIT_FOR_QUEUES_MAX,
+  WAIT_FOR_QUEUES_TIMEOUT_MAX_MS,
+  WAIT_FOR_QUEUES_TIMEOUT_MIN_MS,
 } from "../../broker/types.js";
 import { consumerIdSchema, messageIdSchema, queueNameSchema } from "./common.js";
 
@@ -49,6 +51,17 @@ export const consumeSchema = z
     prefetch: z.number().int().min(1).max(PREFETCH_MAX).optional(),
     /** Hold a message until these queues no longer contain its id. */
     waitForQueues: z.array(queueNameSchema).max(WAIT_FOR_QUEUES_MAX).optional(),
+    /**
+     * Release the message if a dependency still holds it after this
+     * many ms (0/omitted = wait forever). The delivered message carries
+     * `dependencyTimedOut: true` when the gate was released this way.
+     */
+    waitForQueuesTimeoutMs: z
+      .number()
+      .int()
+      .min(WAIT_FOR_QUEUES_TIMEOUT_MIN_MS)
+      .max(WAIT_FOR_QUEUES_TIMEOUT_MAX_MS)
+      .optional(),
   })
   .strict();
 

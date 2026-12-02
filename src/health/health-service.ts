@@ -1,4 +1,5 @@
 import { ApiError } from "../api/errors.js";
+import { SERVER_VERSION } from "../version.js";
 import type { Logger } from "../infrastructure/logging/logger.js";
 
 export interface ReadinessCheck {
@@ -9,6 +10,7 @@ export interface ReadinessCheck {
 export interface LivenessStatus {
   status: "ok";
   service: "themq";
+  version: string;
   uptimeSeconds: number;
 }
 
@@ -35,6 +37,7 @@ export class HealthService {
     return {
       status: "ok",
       service: "themq",
+      version: SERVER_VERSION,
       uptimeSeconds: Math.floor((Date.now() - this.startedAt) / 1000),
     };
   }

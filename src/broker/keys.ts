@@ -2,8 +2,11 @@
  * Redis key layout for the broker.
  *
  * Everything lives under a single configurable prefix. Queue names are
- * embedded verbatim in keys (any non-control characters allowed); callers
- * that use SCAN patterns must escape glob characters via `escapeGlob`.
+ * embedded verbatim in keys, but must never contain `:` (the key-segment
+ * separator) — the API schema enforces this so two queue names can never
+ * alias each other's keys. Other non-control characters are allowed;
+ * callers that use SCAN patterns must escape glob characters via
+ * `escapeGlob`.
  */
 
 /** Suffix shared by the pending-set key builder and the Lua scripts. */

@@ -8,7 +8,7 @@ import { loadConfig } from "../../src/config/env.js";
 import { HealthService } from "../../src/health/health-service.js";
 import { createLogger } from "../../src/infrastructure/logging/logger.js";
 
-const TOKEN = "test-token-123";
+const TOKEN = "test-token-1234567890";
 
 async function buildTestApp(broker: BrokerService): Promise<AppInstance> {
   const config = loadConfig({ API_TOKEN: TOKEN });
@@ -34,6 +34,7 @@ function queueStats(queue: string): QueueStats {
     requeued: 0,
     deleted: 0,
     updated: 0,
+    deadLettered: 0,
     createdAt: 1,
   };
 }

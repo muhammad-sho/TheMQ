@@ -1,0 +1,123 @@
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { ApiError } from "../../src/api/errors.js";
+import { buildTestBroker, closeTestBroker, uniquePrefix, type TestBroker } from "./helpers.js";
+
+describe("delivery semantics hardening", () => {
+  let system: TestBroker;
+
+  beforeEach(async () => {
+    system = await buildTestBroker(uniquePrefix("delivery"), { SWEEPER_INTERVAL_MS: "100" });
+  });
+
+  afterEach(async () => {
+    await closeTestBroker(system);
+  });
+
+  it("preserves FIFO when upserting a ready message in the middle", async () => {
+    await system.broker.publish("q", { v: 1 }, { id: "a" });
+    await system.broker.publish("q", { v: 1 }, { id: "b" });
+    await system.broker.publish("q", { v: 1 }, { id: "c" });
+    await system.broker.publish("q", { v: 2 }, { id: "b", upsert: true });
+    const out = await system.broker.consume("q", { consumerId: "c1", count: 10 });
+    expect(out.messages.map((m) => m.id)).toEqual(["a", "b", "c"]);
+  });
+
+  it("preserves FIFO when resetting a ready message's TTL to zero", async () => {
+    await system.broker.publish("q", { v: 1 }, { id: "a" });
+    await system.broker.publish("q", { v: 1 }, { id: "b" });
+    await system.broker.publish("q", { v: 1 }, { id: "c" });
+    await system.broker.setMessageTtl("q", "b", 0);
+    const out = await system.broker.consume("q", { consumerId: "c1", count: 10 });
+    expect(out.messages.map((m) => m.id)).toEqual(["a", "b", "c"]);
+  });
+
+  it("redelivers requeued messages at the tail", async () => {
+    await system.broker.publish("q", { v: 1 }, { id: "a" });
+    await system.broker.publish("q", { v: 1 }, { id: "b" });
+    const first = await system.broker.consume("q", { consumerId: "c1", count: 1 });
+    expect(first.messages[0]?.id).toBe("a");
+    await system.broker.requeue("q", "a");
+    const next = await system.broker.consume("q", { consumerId: "c1", count: 10 });
+    expect(next.messages.map((m) => m.id)).toEqual(["b", "a"]);
+  });
+
+  it("releases a stuck dependency gate after waitForQueuesTimeoutMs", async () => {
+    await system.broker.publish("primary", { v: 1 }, { id: "shared" });
+    await system.broker.publish("blocker", { v: 1 }, { id: "shared", ttlMs: 60_000 });
+
+    const held = await system.broker.consume("primary", {
+      consumerId: "c1",
+      waitForQueues: ["blocker"],
+      waitForQueuesTimeoutMs: 100,
+    });
+    expect(held.messages).toEqual([]);
+
+    // Without a timeout it stays gated...
+    const still = await system.broker.consume("primary", {
+      consumerId: "c1",
+      waitForQueues: ["blocker"],
+      waitForQueuesTimeoutMs: 100,
+    });
+    expect(still.messages).toEqual([]);
+
+    await new Promise((r) => setTimeout(r, 150));
+    const released = await system.broker.consume("primary", {
+      consumerId: "c1",
+      waitForQueues: ["blocker"],
+      waitForQueuesTimeoutMs: 100,
+    });
+    expect(released.messages.map((m) => m.id)).toEqual(["shared"]);
+    expect(released.messages[0]?.dependencyTimedOut).toBe(true);
+  });
+
+  it("moves exhausted messages to a dead-letter queue", async () => {
+    // build a separate system with caps
+    await closeTestBroker(system);
+    system = await buildTestBroker(uniquePrefix("dlq"), {
+      SWEEPER_INTERVAL_MS: "100",
+      MAX_DELIVERY_ATTEMPTS: "2",
+      DEAD_LETTER_QUEUE: "dead",
+    });
+    await system.broker.publish("q", { v: 1 }, { id: "poison" });
+
+    // delivery 1
+    const one = await system.broker.consume("q", { consumerId: "c1", visibilityTimeoutMs: 100 });
+    expect(one.messages).toHaveLength(1);
+    // visibility expiry -> redelivery (delivery 2)
+    await new Promise((r) => setTimeout(r, 150));
+    const two = await system.broker.consume("q", { consumerId: "c2", visibilityTimeoutMs: 100 });
+    expect(two.messages[0]?.deliveryCount).toBe(2);
+    // second failure reclaims -> now at cap -> DLQ
+    await new Promise((r) => setTimeout(r, 150));
+    await system.broker.sweep("q");
+
+    expect((await system.broker.getQueue("q")).ready).toBe(0);
+    const moved = await system.broker.getMessage("dead", "q:poison");
+    expect(moved.deliveryCount).toBe(2);
+    expect(moved.state).toBe("ready");
+    const dlq = await system.broker.consume("dead", { consumerId: "d1", count: 10 });
+    expect(dlq.messages.map((m) => m.id)).toEqual(["q:poison"]);
+    expect((await system.broker.getQueue("q")).deadLettered).toBe(1);
+  });
+
+  it("caps queue length when MAX_QUEUE_LENGTH is set", async () => {
+    await closeTestBroker(system);
+    system = await buildTestBroker(uniquePrefix("cap"), { MAX_QUEUE_LENGTH: "2" });
+    await system.broker.publish("q", { v: 1 }, { id: "a" });
+    await system.broker.publish("q", { v: 1 }, { id: "b" });
+    await expectCode(system.broker.publish("q", { v: 1 }, { id: "c" }), "SERVICE_UNAVAILABLE");
+    // upsert of an existing id is still allowed at capacity
+    await system.broker.publish("q", { v: 9 }, { id: "a", upsert: true });
+  });
+});
+
+async function expectCode(promise: Promise<unknown>, code: string): Promise<void> {
+  try {
+    await promise;
+  } catch (err) {
+    expect(err).toBeInstanceOf(ApiError);
+    expect((err as ApiError).code).toBe(code);
+    return;
+  }
+  throw new Error(`Expected ${code}`);
+}

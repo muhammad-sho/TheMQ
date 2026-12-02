@@ -1,6 +1,11 @@
 import { z } from "zod";
-import { PREFETCH_MAX, WAIT_FOR_QUEUES_MAX } from "../../broker/types.js";
-import { consumerIdSchema, queueNameSchema } from "./common.js";
+import {
+  PREFETCH_MAX,
+  WAIT_FOR_QUEUES_MAX,
+  WAIT_FOR_QUEUES_TIMEOUT_MAX_MS,
+  WAIT_FOR_QUEUES_TIMEOUT_MIN_MS,
+} from "../../broker/types.js";
+import { consumerIdSchema, messageIdSchema, queueNameSchema } from "./common.js";
 import { requeueBodySchema } from "./messages.js";
 
 /** First frame a persistent consumer must send after connecting. */
@@ -15,6 +20,21 @@ export const helloSchema = z
      * the message is never leased while it waits.
      */
     waitForQueues: z.array(queueNameSchema).max(WAIT_FOR_QUEUES_MAX).optional(),
+    /** Release after this many ms if a dependency still holds the id. */
+    waitForQueuesTimeoutMs: z
+      .number()
+      .int()
+      .min(WAIT_FOR_QUEUES_TIMEOUT_MIN_MS)
+      .max(WAIT_FOR_QUEUES_TIMEOUT_MAX_MS)
+      .optional(),
+  })
+  .strict();
+
+/** Ack frame: action + a valid message id. */
+export const ackFrameSchema = z
+  .object({
+    action: z.literal("ack"),
+    id: messageIdSchema,
   })
   .strict();
 
@@ -22,6 +42,6 @@ export const helloSchema = z
 export const requeueFrameSchema = requeueBodySchema
   .extend({
     action: z.literal("requeue"),
-    id: z.string().min(1),
+    id: messageIdSchema,
   })
   .strict();

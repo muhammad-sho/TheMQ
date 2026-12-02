@@ -23,11 +23,11 @@ export function isFatalConnectionError(error: unknown): boolean {
 
 /** A message the broker failed to settle because it is already gone. */
 export function isAlreadySettled(error: unknown): boolean {
-  if (typeof error !== "object" || error === null) return false;
-  const message = (error as { message?: unknown }).message;
-  return (
-    typeof message === "string" && (message.includes("NOT_FOUND") || message.includes("CONFLICT"))
-  );
+  const code = apiCodeOf(error);
+  if (code !== undefined) return code === "NOT_FOUND" || code === "CONFLICT";
+  // Fall back to substring matching when no structured code survives.
+  const message = errorMessage(error);
+  return message.includes("NOT_FOUND") || message.includes("CONFLICT");
 }
 
 /** One-line remediation per TheMQ error code (empty = the message says it all). */

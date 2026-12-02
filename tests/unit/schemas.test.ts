@@ -8,6 +8,22 @@ import {
 import { helloSchema } from "../../src/api/schemas/subscribe.js";
 
 describe("broker schemas", () => {
+  it("rejects ':' in queue names", () => {
+    expect(consumeSchema.safeParse({ waitForQueues: ["a:b"] }).success).toBe(false);
+    expect(helloSchema.safeParse({ action: "hello", waitForQueues: ["a:b"] }).success).toBe(false);
+  });
+
+  it("accepts a bounded waitForQueues timeout", () => {
+    expect(
+      consumeSchema.safeParse({ waitForQueues: ["x"], waitForQueuesTimeoutMs: 5000 }).success,
+    ).toBe(true);
+    expect(consumeSchema.safeParse({ waitForQueuesTimeoutMs: 1 }).success).toBe(false);
+    expect(consumeSchema.safeParse({ waitForQueuesTimeoutMs: -1 }).success).toBe(false);
+    expect(helloSchema.safeParse({ action: "hello", waitForQueuesTimeoutMs: 60_000 }).success).toBe(
+      true,
+    );
+  });
+
   it("accepts a minimal publish body with a mandatory id", () => {
     expect(
       publishMessageSchema.safeParse({ id: "msg_1", data: { message: "hello" } }).success,

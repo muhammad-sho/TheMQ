@@ -10,13 +10,18 @@ Authorization: Bearer <API_TOKEN>
 
 When `API_TOKEN` is unset, TheMQ generates a random token on first start
 and persists it in Redis. The value is never logged — fetch it with
-`redis-cli GET <REDIS_KEY_PREFIX>:auth:api-token`, or pin `API_TOKEN`
-(the Compose file pins one by default, overridable via environment).
-There is no default secret baked into the image.
-`AUTH_DISABLED=true` disables auth (development only).
+`redis-cli GET <REDIS_KEY_PREFIX>:auth:api-token`, or pin `API_TOKEN`.
+No token is committed anywhere; there is no default secret in the image
+or Compose file.
+`AUTH_DISABLED=true` disables auth (development only; refused when
+`NODE_ENV=production`). A pinned `API_TOKEN` must be at least 16
+characters.
 
 Conventions used below: `$TOKEN` is the bearer token, `localhost:3000`
 the server. `queue` and message `id` segments are URL-encoded.
+
+Queue names must not contain `:` (the key-segment separator) or control
+characters; message ids are otherwise unrestricted (up to 500 chars).
 
 ## Message format
 
@@ -53,14 +58,45 @@ Failures return a stable body, never backend internals:
 { "error": { "code": "NOT_FOUND", "message": "queue 'x' not found." } }
 ```
 
-| Code                  | HTTP | Meaning                                                                          |
-| --------------------- | ---- | -------------------------------------------------------------------------------- |
-| `VALIDATION_ERROR`    | 400  | Invalid input (schemas are strict; malformed JSON bodies map here too)           |
-| `UNAUTHENTICATED`     | 401  | Missing or invalid Bearer token                                                  |
-| `NOT_FOUND`           | 404  | Unknown queue, message, or route                                                 |
-| `CONFLICT`            | 409  | Message is not in the required state (e.g. settling a message that isn't leased) |
-| `SERVICE_UNAVAILABLE` | 503  | Redis unreachable                                                                |
-| `INTERNAL_ERROR`      | 500  | Unexpected failure                                                               |
+| Code                  | HTTP | Meaning                                                                            |
+| --------------------- | ---- | ---------------------------------------------------------------------------------- |
+| `VALIDATION_ERROR`    | 400  | Invalid input (schemas are strict; malformed JSON bodies map here too)             |
+| `UNAUTHENTICATED`     | 401  | Missing or invalid Bearer token                                                    |
+| `NOT_FOUND`           | 404  | Unknown queue, message, or route                                                   |
+| `CONFLICT`            | 409  | Message is not in the required state (e.g. settling a message that isn't leased)   |
+| `SERVICE_UNAVAILABLE` | 503  | Redis unreachable, queue full (`MAX_QUEUE_LENGTH`), or backend timeout (retryable) |
+| `INTERNAL_ERROR`      | 500  | Unexpected failure                                                                 |
+
+## Capabilities
+
+`GET /capabilities` returns server version + machine-readable features,
+so clients can detect support instead of probing errors:
+
+```json
+{
+  "service": "themq",
+  "version": "3.5.0",
+  "capabilities": {
+    "waitForQueues": true,
+    "waitForQueuesTimeout": true,
+    "deadLetterQueue": true,
+    "upsert": true,
+    "messageTtl": true,
+    "websocketSubscribe": true
+  },
+  "limits": {
+    "maxMessageBytes": 1048576,
+    "defaultPrefetch": 100,
+    "maxConsumeCount": 100,
+    "maxQueueLength": 0,
+    "maxDeliveryAttempts": 0,
+    "deadLetterQueue": null
+  }
+}
+```
+
+`GET /health/live` includes `version`. TheMQ is a single-instance
+service per Redis prefix; see deployment docs.
 
 ## Queues
 
@@ -79,7 +115,7 @@ curl -s -H "Authorization: Bearer $TOKEN" localhost:3000/queues
 
 Inspect one queue — depths, per-consumer leases (up to 1000 consumers),
 lifetime counters (`published`, `delivered`, `acked`, `requeued`,
-`deleted`, `updated`):
+`deleted`, `updated`, `deadLettered`):
 
 ```bash
 curl -s -H "Authorization: Bearer $TOKEN" localhost:3000/queues/orders
@@ -113,9 +149,10 @@ upserted: false, skipped: false, deliveryCount: 0}`.
 - Existing id without `upsert` → `409 CONFLICT`.
 - Existing id with `"upsert": true` → `200 OK` with `upserted: true`: the
   message is updated in place with the new data and TTL, as if freshly
-  published (moved to the tail of ready, or re-scored when delayed;
-  deliveries reset; the original creation time is kept). Still only one
-  copy ever exists.
+  published (deliveries reset; the original creation time is kept). A
+  message that stays `ready` keeps its FIFO position; one that moves
+  between `ready` and `delayed` is re-placed by its new availability.
+  Still only one copy ever exists.
 - Upserting a leased (`unacked`) message → `409 CONFLICT` — ack or requeue
   it first, exactly like delete and TTL changes.
 - Existing id (queued or leased) with `"onConflict": "skip"` → `200 OK`
@@ -124,6 +161,9 @@ upserted: false, skipped: false, deliveryCount: 0}`.
   the ready position stays, and any lease stays intact (its holder can
   still ack). Use this when a conflict is an expected state, not an error.
 - Payloads over `MAX_MESSAGE_BYTES` → `400`.
+- When `MAX_QUEUE_LENGTH` is set, a new id published into a full queue
+  → `503 SERVICE_UNAVAILABLE` (retryable); upserting an existing id is
+  still allowed.
 
 ## Inspect a message
 
@@ -142,7 +182,7 @@ curl -s -X POST localhost:3000/queues/orders/consume \
 ```
 
 Response: `{consumerId, messages: [{id, queue, data, deliveryCount,
-redelivered, visibleAt}]}`. Consuming an unknown queue → `404` (declare or
+redelivered, dependencyTimedOut, visibleAt}]}`. Consuming an unknown queue → `404` (declare or
 publish first).
 
 - `consumerId` (optional, generated when empty) — identifies the consumer
@@ -159,6 +199,11 @@ publish first).
   delivered once every queue releases the id. The consumer's own queue
   is ignored. FIFO applies: a gated head message also holds back newer
   messages in the same queue.
+- `waitForQueuesTimeoutMs` (optional; 0/omitted = wait forever) — release
+  a gated message after this many ms even if a dependency still holds
+  it. The message is then delivered with `dependencyTimedOut: true`.
+  Breaks accidental cyclic/absent dependencies. (`DEFAULT_WAIT_FOR_QUEUES_TIMEOUT_MS`
+  sets the server default.)
 - Competing consumers each get different messages; delivery is FIFO.
 
 Due delayed messages are promoted and expired leases reclaimed inline, so
@@ -191,23 +236,26 @@ Hello fields: `consumerId` (optional, generated when omitted),
 `waitForQueues` (optional array of up to 20 queue names; the broker
 withholds a message while any of those queues still contains its id —
 the same dependency gate as HTTP consume, but pushed, with no polling
-and no lease held while waiting). Listing the consumer's own queue is a
-protocol error. The first frame must be `hello` (10 s grace, then the
-socket closes with code `4400`).
+and no lease held while waiting), plus `waitForQueuesTimeoutMs`.
+Listing the consumer's own queue is a protocol error. The first frame
+must be `hello` (10 s grace, then the socket closes with code `4400`).
+Inbound frames are capped (`MAX_MESSAGE_BYTES` payload + a per-socket
+rate limit; excess closes with `1008`); output is sent in order.
 
 Client actions:
 
-| Action frame                                       | Reply                                                                                     |
-| -------------------------------------------------- | ----------------------------------------------------------------------------------------- |
-| `{ "action": "ack", "id" }`                        | `{ "type": "acked", "id", "deliveries" }`                                                 |
-| `{ "action": "requeue", "id", "data"?, "ttlMs"? }` | `{ "type": "requeued", "id", "queue", "requeued", "state", "availableAt", "deliveries" }` |
-| `{ "action": "cancel" }`                           | `{ "type": "cancelled", "requeued" }`, then close `1000`                                  |
+| Action frame                                       | Reply                                                                                                     |
+| -------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| `{ "action": "ack", "id" }`                        | `{ "type": "acked", "id", "deliveries" }`                                                                 |
+| `{ "action": "requeue", "id", "data"?, "ttlMs"? }` | `{ "type": "requeued", "id", "queue", "requeued", "deadLettered", "state", "availableAt", "deliveries" }` |
+| `{ "action": "cancel" }`                           | `{ "type": "cancelled", "requeued" }`, then close `1000`                                                  |
 
 Violations and settle failures arrive as
 `{ "type": "error", "code", "message", "id"? }` and never close the socket.
 Settling a message that is not leased reports `CONFLICT`, exactly like
 the HTTP endpoints. Requeue frames are strict: only `action`, `id`,
 `data`, and `ttlMs` are accepted; unknown fields report `PROTOCOL_ERROR`.
+`id` is validated like a message id.
 
 Lifecycle:
 
@@ -242,11 +290,24 @@ curl -s -X POST localhost:3000/queues/orders/messages/msg_123/requeue \
 deliveries}`). Queue + id identify the message; no owner needed.
 - Requeue is for leased messages (picked up but unacked): plain `{}` returns
   it to the ready tail with its original details; `data` replaces the payload
-  and `ttlMs` delays redelivery (`{id, queue, requeued: true, state,
-availableAt, deliveries}`). The next delivery keeps the same id with an
-  incremented `deliveryCount` and `redelivered: true`.
+  and `ttlMs` delays redelivery (`{id, queue, requeued: true, deadLettered,
+state, availableAt, deliveries}`). The next delivery keeps the same id with
+  an incremented `deliveryCount` and `redelivered: true`.
 - Only leased (`unacked`) messages can be settled — otherwise `409`.
   Waiting messages (never picked up) are edited with upsert instead.
+- **Settle ownership.** Queue + id identify the message; **no consumer
+  ownership is checked** for ack/requeue. Any holder of the API token
+  can settle any leased message. This is intentional (n8n's
+  `laterMessageNode` settles over a different identity) but means a
+  shared token grants full settlement rights; see `MAX_DELIVERY_ATTEMPTS`.
+- **Ordering.** Delivery is FIFO. A message that stays `ready`
+  (including a zero-TTL update or a ready in-place upsert) keeps its
+  position. A message that becomes available again — promoted from
+  `delayed`, requeued, reclaimed after a lease timeout, restored on
+  disconnect, or moved between ready and delayed — is placed at the
+  **tail** for redelivery. A dependency-gated head retains its head
+  position. No attempt is made to restore an expired lease to its old
+  slot.
 
 ## Delete a queued message
 
@@ -269,9 +330,24 @@ curl -s -X PUT localhost:3000/queues/orders/messages/msg_123/ttl \
 
 Sets availability to now + `ttl` ms and moves the message between ready
 and delayed accordingly (`{id, queue, state, availableAt}`). `0` makes it
-available immediately. When the TTL passes, the message is delivered to
+available immediately; a ready message whose TTL stays zero keeps its
+FIFO position. When the TTL passes, the message is delivered to
 consumers normally — nothing else happens. Missing messages → `404`;
 leased messages → `409`.
+
+## Poison messages / dead-letter queue
+
+Optional (off by default). Set `MAX_DELIVERY_ATTEMPTS` (e.g. `5`) and
+`DEAD_LETTER_QUEUE` (e.g. `dead`). When a message's `deliveryCount`
+reaches the cap and it would be requeued again (visibility expiry or
+`requeue`), it is moved instead to `DEAD_LETTER_QUEUE` as
+`<sourceQueue>:<id>`, preserving payload, `deliveryCount`, and
+`createdAt`. The source queue's `deadLettered` counter increments; the
+requeued message in the dead-letter queue starts ready. Requeueing a
+message to itself or acking first resets `deliveryCount` to `0`. A
+`requeue` onto a capped message reports `requeued: false,
+deadLettered: true` (`requeued` frame `deadLettered: true`). Inspect or
+consume the dead-letter queue like any other queue.
 
 ## Cancel a consumer
 

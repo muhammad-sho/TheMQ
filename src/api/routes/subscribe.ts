@@ -1,12 +1,13 @@
-import type * as WebSocket from "ws";
+import WebSocket from "ws";
 import { ApiError } from "../errors.js";
 import { frameToString } from "../frames.js";
-import { requeueFrameSchema } from "../schemas/subscribe.js";
+import { ackFrameSchema, requeueFrameSchema } from "../schemas/subscribe.js";
 import type { OutgoingMessage, SubscriberHandle } from "../../broker/subscriptions.js";
 import type { Json } from "../../broker/types.js";
 import { queueParamsSchema } from "../schemas/common.js";
 import { helloSchema } from "../schemas/subscribe.js";
 import { parseWith } from "./helpers.js";
+import type { Logger } from "../../infrastructure/logging/logger.js";
 import type { ApiServices, AppInstance } from "../server.js";
 
 /**
@@ -19,14 +20,50 @@ export const SUBSCRIBE_CLOSE_QUEUE_DELETED = 4410;
 
 const HELLO_TIMEOUT_MS = 10_000;
 const HEARTBEAT_INTERVAL_MS = 30_000;
+/** Max client frames queued behind slow processing before the socket is closed. */
+const MAX_PENDING_FRAMES = 100;
+export const SUBSCRIBE_CLOSE_RATE_LIMITED = 1008;
 
 interface ServerFrame {
   type: string;
   [key: string]: unknown;
 }
 
-function sendFrame(socket: WebSocket.WebSocket, frame: ServerFrame): void {
-  socket.send(JSON.stringify(frame));
+/**
+ * Per-socket ordered sender. `ws.send` calls are ordered, but async frame
+ * handlers can interleave a push delivery with an ack reply; chaining
+ * makes the logical order deterministic. Closed sockets are skipped and
+ * send errors never throw into the caller.
+ */
+function createFrameSender(
+  socket: WebSocket,
+  logger: Logger,
+): (frame: ServerFrame) => Promise<void> {
+  let chain: Promise<void> = Promise.resolve();
+  return (frame: ServerFrame): Promise<void> => {
+    const payload = JSON.stringify(frame);
+    chain = chain
+      .then(async () => {
+        if (socket.readyState !== WebSocket.OPEN) return;
+        await new Promise<void>((resolve) => {
+          try {
+            socket.send(payload, (err?: Error) => {
+              if (err) {
+                logger.debug({ err, event: "ws-send-failed" }, "WebSocket send failed");
+              }
+              resolve();
+            });
+          } catch (err) {
+            logger.debug({ err, event: "ws-send-failed" }, "WebSocket send failed");
+            resolve();
+          }
+        });
+      })
+      .catch(() => {
+        // Chain must survive a single bad frame.
+      });
+    return chain;
+  };
 }
 
 function errorFrame(code: string, message: string, id?: string): ServerFrame {
@@ -65,11 +102,27 @@ export function registerSubscribeRoutes(app: AppInstance, services: ApiServices)
   });
 
   async function handleSubscription(
-    socket: WebSocket.WebSocket,
+    socket: WebSocket,
     request: { params: unknown },
   ): Promise<void> {
     const params = parseWith(queueParamsSchema, request.params, "path parameters");
     const queue = params.queue;
+    const sendFrame = createFrameSender(socket, logger);
+
+    // Token bucket: bounds a client that sprays frames without blocking
+    // legitimate ack bursts (prefetch can be up to 1000).
+    const capacity = config.wsFrameRateLimitPerSecond;
+    let tokens = capacity;
+    let tokensUpdatedAt = Date.now();
+    const allowFrame = (): boolean => {
+      const now = Date.now();
+      tokens = Math.min(capacity, tokens + ((now - tokensUpdatedAt) / 1000) * capacity);
+      tokensUpdatedAt = now;
+      if (tokens < 1) return false;
+      tokens -= 1;
+      return true;
+    };
+    let pendingFrames = 0;
 
     // Attach listeners before the first await: a fast client hello
     // arriving during the queue check would otherwise be dropped (ws
@@ -84,12 +137,11 @@ export function registerSubscribeRoutes(app: AppInstance, services: ApiServices)
     let helloTimer: ReturnType<typeof setTimeout> | undefined = setTimeout(() => {
       helloTimer = undefined;
       if (helloAccepted) return;
-      try {
-        sendFrame(socket, errorFrame("PROTOCOL_ERROR", "Expected a hello frame first."));
-        socket.close(SUBSCRIBE_CLOSE_PROTOCOL_ERROR, "No hello frame");
-      } catch {
-        // ignore — socket is already gone
-      }
+      void sendFrame(errorFrame("PROTOCOL_ERROR", "Expected a hello frame first."))
+        .then(() => socket.close(SUBSCRIBE_CLOSE_PROTOCOL_ERROR, "No hello frame"))
+        .catch(() => {
+          // ignore — socket is already gone
+        });
     }, HELLO_TIMEOUT_MS);
     let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
     let awaitingPong = false;
@@ -127,11 +179,27 @@ export function registerSubscribeRoutes(app: AppInstance, services: ApiServices)
     };
 
     let frameChain: Promise<void> = Promise.resolve();
+    let rateLimited = false;
     socket.on("message", (raw: WebSocket.RawData) => {
+      if (rateLimited) return;
+      if (pendingFrames >= MAX_PENDING_FRAMES || !allowFrame()) {
+        rateLimited = true;
+        void sendFrame(errorFrame("RATE_LIMITED", "Too many client frames; closing connection."));
+        try {
+          socket.close(SUBSCRIBE_CLOSE_RATE_LIMITED, "Frame rate limit exceeded");
+        } catch {
+          // ignore — socket is already gone
+        }
+        return;
+      }
+      pendingFrames += 1;
       frameChain = frameChain
         .then(() => onClientFrame(raw))
         .catch((err: unknown) => {
           logger.warn({ err, queue, event: "frame-failed" }, "Client frame handling failed");
+        })
+        .finally(() => {
+          pendingFrames -= 1;
         });
     });
     socket.on("close", cleanup);
@@ -153,7 +221,7 @@ export function registerSubscribeRoutes(app: AppInstance, services: ApiServices)
       await broker.getQueue(queue);
     } catch (err) {
       if (err instanceof ApiError && err.code === "NOT_FOUND") {
-        sendFrame(socket, errorFrame("NOT_FOUND", `Queue '${queue}' not found.`));
+        await sendFrame(errorFrame("NOT_FOUND", `Queue '${queue}' not found.`));
         socket.close(SUBSCRIBE_CLOSE_UNKNOWN_QUEUE, "Unknown queue");
         return;
       }
@@ -165,7 +233,7 @@ export function registerSubscribeRoutes(app: AppInstance, services: ApiServices)
       try {
         frame = JSON.parse(frameToString(raw)) as unknown;
       } catch {
-        sendFrame(socket, errorFrame("PROTOCOL_ERROR", "Frame must be JSON."));
+        void sendFrame(errorFrame("PROTOCOL_ERROR", "Frame must be JSON."));
         return;
       }
       const record = (typeof frame === "object" && frame !== null ? frame : {}) as Record<
@@ -190,7 +258,7 @@ export function registerSubscribeRoutes(app: AppInstance, services: ApiServices)
         }
         handle = sub;
         consumerId = sub.consumerId;
-        sendFrame(socket, {
+        void sendFrame({
           type: "ready",
           queue,
           consumerId,
@@ -229,11 +297,11 @@ export function registerSubscribeRoutes(app: AppInstance, services: ApiServices)
       consumerId?: string;
       prefetch?: number;
       waitForQueues?: string[];
+      waitForQueuesTimeoutMs?: number;
     }): Promise<SubscriberHandle | undefined> {
       try {
         if (input.waitForQueues?.includes(queue)) {
-          sendFrame(
-            socket,
+          await sendFrame(
             errorFrame(
               "PROTOCOL_ERROR",
               `waitForQueues cannot include the consumer's own queue '${queue}'.`,
@@ -249,16 +317,23 @@ export function registerSubscribeRoutes(app: AppInstance, services: ApiServices)
           ...(input.waitForQueues !== undefined && input.waitForQueues.length > 0
             ? { waitForQueues: input.waitForQueues }
             : {}),
+          waitForQueuesTimeoutMs:
+            input.waitForQueuesTimeoutMs ?? config.defaultWaitForQueuesTimeoutMs,
           send: (message: OutgoingMessage) => {
-            sendFrame(socket, { type: "message", ...message });
+            // Fail synchronously if the socket is gone so fillSubscriber
+            // removes the dead subscription instead of leaking leases.
+            if (socket.readyState !== WebSocket.OPEN) {
+              throw new Error("subscriber socket is not open");
+            }
+            void sendFrame({ type: "message", ...message });
           },
         });
       } catch (err) {
         if (err instanceof ApiError) {
-          sendFrame(socket, errorFrame(err.code, err.message));
+          await sendFrame(errorFrame(err.code, err.message));
         } else {
           logger.warn({ err, queue, event: "subscribe-failed" }, "Subscription setup failed");
-          sendFrame(socket, errorFrame("INTERNAL_ERROR", "Failed to subscribe."));
+          await sendFrame(errorFrame("INTERNAL_ERROR", "Failed to subscribe."));
         }
         try {
           socket.close(1011, "Subscribe failed");
@@ -269,13 +344,17 @@ export function registerSubscribeRoutes(app: AppInstance, services: ApiServices)
       }
     }
 
-    function parseHello(
-      record: Record<string, unknown>,
-    ): { consumerId?: string; prefetch?: number; waitForQueues?: string[] } | undefined {
+    function parseHello(record: Record<string, unknown>):
+      | {
+          consumerId?: string;
+          prefetch?: number;
+          waitForQueues?: string[];
+          waitForQueuesTimeoutMs?: number;
+        }
+      | undefined {
       const result = helloSchema.safeParse(record);
       if (!result.success) {
-        sendFrame(
-          socket,
+        void sendFrame(
           errorFrame("PROTOCOL_ERROR", 'First frame must be {"action":"hello", ...}.'),
         );
         return undefined;
@@ -286,6 +365,9 @@ export function registerSubscribeRoutes(app: AppInstance, services: ApiServices)
         ...(result.data.waitForQueues !== undefined
           ? { waitForQueues: [...new Set(result.data.waitForQueues)] }
           : {}),
+        ...(result.data.waitForQueuesTimeoutMs !== undefined
+          ? { waitForQueuesTimeoutMs: result.data.waitForQueuesTimeoutMs }
+          : {}),
       };
     }
 
@@ -293,63 +375,68 @@ export function registerSubscribeRoutes(app: AppInstance, services: ApiServices)
      * Optional requeue terms from the frame; unknown or invalid extras
      * are a protocol error, never a silent plain requeue.
      */
-    function parseRequeueExtras(
-      record: Record<string, unknown>,
-    ): { data?: Json; ttlMs?: number } | undefined {
-      const result = requeueFrameSchema.safeParse(record);
-      if (!result.success) {
-        const id = record["id"];
-        sendFrame(
-          socket,
-          errorFrame(
-            "PROTOCOL_ERROR",
-            "Invalid requeue options.",
-            typeof id === "string" ? id : undefined,
-          ),
-        );
-        return undefined;
-      }
-      return {
-        ...(result.data.data !== undefined ? { data: result.data.data } : {}),
-        ...(result.data.ttlMs !== undefined ? { ttlMs: result.data.ttlMs } : {}),
-      };
-    }
-
     async function onActionFrame(
       record: Record<string, unknown>,
       sub: SubscriberHandle,
     ): Promise<void> {
       const action = record["action"];
-      if (action === "ack" || action === "requeue") {
-        const id = record["id"];
-        if (typeof id !== "string" || id === "") {
-          sendFrame(socket, errorFrame("PROTOCOL_ERROR", "Action frames need a message id."));
+      if (action === "ack") {
+        const parsed = ackFrameSchema.safeParse(record);
+        if (!parsed.success) {
+          const id = record["id"];
+          void sendFrame(
+            errorFrame(
+              "PROTOCOL_ERROR",
+              "Invalid ack frame.",
+              typeof id === "string" ? id : undefined,
+            ),
+          );
           return;
         }
-        if (action === "ack") {
-          try {
-            const { deliveries } = await broker.ack(queue, id);
-            sendFrame(socket, { type: "acked", id, deliveries });
-          } catch (err) {
-            if (err instanceof ApiError) {
-              sendFrame(socket, errorFrame(err.code, err.message, id));
-              return;
-            }
-            throw err;
+        const id = parsed.data.id;
+        try {
+          const { deliveries } = await broker.ack(queue, id);
+          void sendFrame({ type: "acked", id, deliveries });
+        } catch (err) {
+          if (err instanceof ApiError) {
+            void sendFrame(errorFrame(err.code, err.message, id));
+            return;
           }
-        } else {
-          const extras = parseRequeueExtras(record);
-          if (extras === undefined) return;
-          try {
-            const requeued = await broker.requeue(queue, id, extras);
-            sendFrame(socket, { type: "requeued", ...requeued });
-          } catch (err) {
-            if (err instanceof ApiError) {
-              sendFrame(socket, errorFrame(err.code, err.message, id));
-              return;
-            }
-            throw err;
+          throw err;
+        }
+        // Capacity freed — top this consumer up immediately.
+        await subscriptions.fillConsumer(sub).catch((err: unknown) => {
+          logger.warn({ err, queue, event: "fill-failed" }, "Subscription top-up failed");
+        });
+        return;
+      }
+      if (action === "requeue") {
+        const parsed = requeueFrameSchema.safeParse(record);
+        if (!parsed.success) {
+          const id = record["id"];
+          void sendFrame(
+            errorFrame(
+              "PROTOCOL_ERROR",
+              "Invalid requeue options.",
+              typeof id === "string" ? id : undefined,
+            ),
+          );
+          return;
+        }
+        const id = parsed.data.id;
+        const extras: { data?: Json; ttlMs?: number } = {
+          ...(parsed.data.data !== undefined ? { data: parsed.data.data } : {}),
+          ...(parsed.data.ttlMs !== undefined ? { ttlMs: parsed.data.ttlMs } : {}),
+        };
+        try {
+          const requeued = await broker.requeue(queue, id, extras);
+          void sendFrame({ type: "requeued", ...requeued });
+        } catch (err) {
+          if (err instanceof ApiError) {
+            void sendFrame(errorFrame(err.code, err.message, id));
+            return;
           }
+          throw err;
         }
         // Capacity freed — top this consumer up immediately.
         await subscriptions.fillConsumer(sub).catch((err: unknown) => {
@@ -360,10 +447,10 @@ export function registerSubscribeRoutes(app: AppInstance, services: ApiServices)
       if (action === "cancel") {
         try {
           const { requeued } = await broker.cancelConsumer(queue, sub.consumerId);
-          sendFrame(socket, { type: "cancelled", requeued });
+          await sendFrame({ type: "cancelled", requeued });
         } catch (err) {
           if (err instanceof ApiError) {
-            sendFrame(socket, errorFrame(err.code, err.message));
+            await sendFrame(errorFrame(err.code, err.message));
           } else {
             throw err;
           }
@@ -371,7 +458,7 @@ export function registerSubscribeRoutes(app: AppInstance, services: ApiServices)
         socket.close(1000, "Cancelled by consumer");
         return;
       }
-      sendFrame(socket, errorFrame("PROTOCOL_ERROR", `Unknown action '${String(action)}'.`));
+      void sendFrame(errorFrame("PROTOCOL_ERROR", `Unknown action '${String(action)}'.`));
     }
   }
 }

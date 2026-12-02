@@ -38,9 +38,11 @@ function waitForRedisReady(client: Redis, timeoutMs: number): Promise<void> {
  * one atomic Lua script, so no blocking commands are needed) plus the
  * auth token, health checks, and the background sweeper.
  *
- * All clients use `maxRetriesPerRequest: null` and
- * `enableOfflineQueue: false` so failures surface instead of silently
- * queuing.
+ * Every command is bounded: `maxRetriesPerRequest` caps reconnect
+ * retries, `commandTimeout` caps a single command, and
+ * `enableOfflineQueue: false` rejects immediately while disconnected.
+ * Together they turn a Redis flap into a fast 503 instead of a request
+ * that hangs forever.
  */
 export class RedisConnectionManager {
   private readonly clients = new Set<Redis>();
@@ -58,14 +60,24 @@ export class RedisConnectionManager {
    * throughput lever under parallel load; scripts stay atomic.
    */
   private buildOptions(): {
-    maxRetriesPerRequest: null;
+    maxRetriesPerRequest: number;
     enableOfflineQueue: false;
     enableAutoPipelining: true;
+    commandTimeout: number;
+    connectTimeout: number;
+    keepAlive: number;
+    retryStrategy: (times: number) => number;
   } {
     return {
-      maxRetriesPerRequest: null,
+      maxRetriesPerRequest: 3,
       enableOfflineQueue: false,
       enableAutoPipelining: true,
+      commandTimeout: 5_000,
+      connectTimeout: 10_000,
+      keepAlive: 15_000,
+      // Exponential backoff capped at 5s; never stop reconnecting while
+      // the process is alive (requests fail fast in the meantime).
+      retryStrategy: (times: number) => Math.min(200 * 2 ** Math.min(times - 1, 5), 5_000),
     };
   }
 

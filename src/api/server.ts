@@ -11,6 +11,7 @@ import type { AppConfig } from "../config/schema.js";
 import type { Logger } from "../infrastructure/logging/logger.js";
 import type { HealthService } from "../health/health-service.js";
 import { registerHealthRoutes } from "./routes/health.js";
+import { registerCapabilityRoutes } from "./routes/capabilities.js";
 import { registerMessageRoutes } from "./routes/messages.js";
 import { registerQueueRoutes } from "./routes/queues.js";
 import { registerSubscribeRoutes } from "./routes/subscribe.js";
@@ -62,6 +63,12 @@ export async function buildApp(services: ApiServices): Promise<AppInstance> {
     loggerInstance: logger,
     forceCloseConnections: true,
     bodyLimit: config.maxMessageBytes,
+    // Trust X-Forwarded-* only when explicitly deployed behind a proxy;
+    // otherwise clients could spoof their rate-limit identity.
+    trustProxy: config.trustProxy,
+    // Bound slow/hung clients even before the broker is reached.
+    connectionTimeout: 10_000,
+    requestTimeout: 30_000,
     // No per-request access logs: at thousands of rps they cost ~35%
     // throughput and flood disks. Errors and lifecycle events still log.
     disableRequestLogging: true,
@@ -71,8 +78,15 @@ export async function buildApp(services: ApiServices): Promise<AppInstance> {
   await app.register(rateLimit, {
     max: config.rateLimitMaxPerMinute,
     timeWindow: RATE_LIMIT_WINDOW,
+    // Orchestrator probes must never be throttled: a 429 would take a
+    // healthy container out of rotation.
+    allowList: (request) => PUBLIC_PATHS.has((request.url ?? "").split("?")[0] ?? ""),
   });
-  await app.register(websocket);
+  // Cap inbound frames at the same limit as HTTP bodies; `ws` otherwise
+  // accepts ~100 MiB per frame by default.
+  await app.register(websocket, {
+    options: { maxPayload: config.maxMessageBytes },
+  });
 
   app.addHook("onRequest", async (request, reply) => {
     if (!isAuthorized(request, config)) {
@@ -139,6 +153,7 @@ export async function buildApp(services: ApiServices): Promise<AppInstance> {
   });
 
   registerHealthRoutes(app, services);
+  registerCapabilityRoutes(app, services);
   registerQueueRoutes(app, services);
   registerMessageRoutes(app, services);
   registerSubscribeRoutes(app, services);

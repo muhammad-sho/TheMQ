@@ -4,6 +4,12 @@ export const queueNameSchema = z
   .string()
   .min(1, "Queue name must not be empty.")
   .max(200, "Queue name must be at most 200 characters.")
+  // `:` separates key segments (`:meta`, `:ready`, `:msg:<id>`, ...).
+  // Allowing it in a queue name would let one queue alias another
+  // queue's keys and corrupt both.
+  .refine((name) => !name.includes(":"), {
+    message: "Queue name must not contain ':'.",
+  })
   // eslint-disable-next-line no-control-regex
   .refine((name) => !/[\u0000-\u001f\u007f]/.test(name), {
     message: "Queue name must not contain control characters.",

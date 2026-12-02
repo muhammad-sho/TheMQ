@@ -29,7 +29,7 @@ export class TheMqApi implements ICredentialType {
       typeOptions: { password: true },
       default: "",
       description:
-        "Bearer token: the API_TOKEN value pinned in docker-compose.yml (or your override)",
+        "Bearer token: your TheMQ API_TOKEN. When unset, TheMQ auto-generates one; fetch it with `redis-cli GET <prefix>:auth:api-token`.",
       required: true,
     },
   ];

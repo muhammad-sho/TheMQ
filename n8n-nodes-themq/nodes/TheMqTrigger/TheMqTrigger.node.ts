@@ -12,6 +12,7 @@ import type {
 } from "n8n-workflow";
 import { NodeConnectionTypes, NodeOperationError } from "n8n-workflow";
 import {
+  apiCodeOf,
   describeApiError,
   errorMessage,
   isAlreadySettled,
@@ -242,6 +243,38 @@ export class TheMqTrigger implements INodeType {
     const baseUrl = normalizeBaseUrl(credentials.baseUrl ?? "");
     const apiToken = credentials.apiToken ?? "";
     const wsUrl = `${baseUrl.replace(/^http/, "ws")}/queues/${encodeURIComponent(queue)}/subscribe`;
+
+    // Feature detection: don't rely on a PROTOCOL_ERROR to discover an
+    // old server. If /capabilities exists and says no, fail clearly; a
+    // 404 (pre-3.5.0 server) falls back to protocol-error handling.
+    if (waitForQueueNames.length > 0) {
+      try {
+        const caps = (await this.helpers.requestWithAuthentication.call(this, "theMqApi", {
+          method: "GET",
+          baseURL: baseUrl,
+          url: "/capabilities",
+          json: true,
+        })) as { capabilities?: { waitForQueues?: boolean } };
+        if (caps?.capabilities?.waitForQueues === false) {
+          throw new NodeOperationError(
+            this.getNode(),
+            "Wait for Queues requires TheMQ 3.4.0 or newer; this server does not support it.",
+          );
+        }
+      } catch (error) {
+        if (error instanceof NodeOperationError) throw error;
+        if (apiCodeOf(error) !== "NOT_FOUND") {
+          // Older servers without /capabilities fall through to the
+          // websocket protocol-error path below.
+          if (!/404/.test(errorMessage(error))) {
+            throw new NodeOperationError(
+              this.getNode(),
+              describeApiError(error, { operation: "check capabilities", baseUrl }),
+            );
+          }
+        }
+      }
+    }
 
     // Idempotent declare so listening on a fresh queue does not fail.
     try {

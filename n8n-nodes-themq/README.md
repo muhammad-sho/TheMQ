@@ -14,8 +14,9 @@ a lightweight, Redis-backed message broker built around queues and consumers.
 
 - n8n with community nodes available.
 - TheMQ **3.0.0 or newer**, reachable from n8n. The **Wait for Queues**
-  option requires TheMQ **3.4.0 or newer**.
-- A TheMQ API token.
+  option requires TheMQ **3.4.0 or newer** (feature-checked via
+  `GET /capabilities` on TheMQ **3.5.0+**; older servers fall back to a
+  protocol-error check). A TheMQ API token.
 
 ## Install
 

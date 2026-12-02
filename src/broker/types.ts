@@ -39,6 +39,12 @@ export interface ConsumedMessage {
   /** True when this message was delivered before (retry/redelivery). */
   redelivered: boolean;
   /**
+   * True when a `waitForQueues` dependency outlived the configured
+   * timeout and the message was released anyway. Callers that require a
+   * strict gate should treat this as a failure signal.
+   */
+  dependencyTimedOut: boolean;
+  /**
    * Epoch ms when the lease expires if the message is not acked
    * (`0` = held without a deadline until settled or disconnected,
    * RabbitMQ manual-ack style).
@@ -74,6 +80,8 @@ export interface QueueStats {
   deleted: number;
   /** Messages updated in place via upsert publishing. */
   updated: number;
+  /** Messages moved to the dead-letter queue after exhausting retries. */
+  deadLettered: number;
   createdAt: number;
 }
 
@@ -109,3 +117,6 @@ export const CONSUME_COUNT_MAX = 1000;
 export const TTL_MAX_MS = 2_592_000_000;
 /** Max dependency queues a consumer may wait on per delivery. */
 export const WAIT_FOR_QUEUES_MAX = 20;
+/** Bounds for the optional dependency-wait timeout (0 = wait forever). */
+export const WAIT_FOR_QUEUES_TIMEOUT_MIN_MS = 100;
+export const WAIT_FOR_QUEUES_TIMEOUT_MAX_MS = 86_400_000;

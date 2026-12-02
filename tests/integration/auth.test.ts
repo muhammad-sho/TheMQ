@@ -54,7 +54,10 @@ describe("API token resolution", () => {
   });
 
   it("prefers API_TOKEN from the environment without touching Redis", async () => {
-    const config = testConfig(prefix, { AUTH_DISABLED: "false", API_TOKEN: "pinned-secret" });
+    const config = testConfig(prefix, {
+      AUTH_DISABLED: "false",
+      API_TOKEN: "pinned-secret-0123456789",
+    });
     const { stream, output } = captureLogs();
     const logger = createLogger({ level: "info", destination: stream });
     const connections = new RedisConnectionManager(REDIS_URL, logger);
@@ -62,8 +65,8 @@ describe("API token resolution", () => {
     await connections.waitUntilReady();
     try {
       const resolved = await resolveApiAuth(config, shared, logger);
-      expect(resolved.apiToken).toBe("pinned-secret");
-      expect(output()).not.toContain("pinned-secret");
+      expect(resolved.apiToken).toBe("pinned-secret-0123456789");
+      expect(output()).not.toContain("pinned-secret-0123456789");
     } finally {
       await connections.closeAll();
     }

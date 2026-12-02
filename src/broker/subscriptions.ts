@@ -21,6 +21,8 @@ export interface SubscriberOptions {
    * delivered. Enforced inside the atomic consume script.
    */
   waitForQueues?: string[] | undefined;
+  /** Release a gated message after this many ms (0 = wait forever). */
+  waitForQueuesTimeoutMs?: number | undefined;
   /** Called once per delivered message; throwing marks the subscriber broken. */
   send: (message: OutgoingMessage) => void;
 }
@@ -39,6 +41,7 @@ export interface SubscriberHandle {
 interface Subscriber extends SubscriberHandle {
   prefetch: number;
   waitForQueues: string[];
+  waitForQueuesTimeoutMs: number;
   send: (message: OutgoingMessage) => void;
 }
 
@@ -101,6 +104,7 @@ export class SubscriptionManager {
       token: nextToken++,
       prefetch: options.prefetch,
       waitForQueues: options.waitForQueues ?? [],
+      waitForQueuesTimeoutMs: options.waitForQueuesTimeoutMs ?? 0,
       send: options.send,
     };
     let byConsumer = this.subscribers.get(options.queue);
@@ -114,6 +118,7 @@ export class SubscriptionManager {
     // Index before the first fill: a dependency that clears while the
     // initial consume is in flight must still wake this subscriber.
     this.indexDependencies(subscriber);
+    this.warnOnDependencyCycle(subscriber);
     try {
       await this.fillSubscriber(subscriber);
     } catch (err) {
@@ -226,6 +231,50 @@ export class SubscriptionManager {
     }
   }
 
+  /**
+   * Warn (never reject) when a new subscriber closes a dependency cycle.
+   * A cycle cannot make progress on its own; the optional per-consumer
+   * timeout is the escape hatch, so activation stays usable.
+   */
+  private warnOnDependencyCycle(subscriber: Subscriber): void {
+    if (subscriber.waitForQueues.length === 0) return;
+    const edges = new Map<string, Set<string>>();
+    for (const byConsumer of this.subscribers.values()) {
+      for (const current of byConsumer.values()) {
+        let deps = edges.get(current.queue);
+        if (deps === undefined) {
+          deps = new Set();
+          edges.set(current.queue, deps);
+        }
+        for (const dep of current.waitForQueues) deps.add(dep);
+      }
+    }
+    const seen = new Set<string>();
+    const stack = [...subscriber.waitForQueues];
+    let cycle = false;
+    while (stack.length > 0 && !cycle) {
+      const queue = stack.pop() as string;
+      if (queue === subscriber.queue) {
+        cycle = true;
+        break;
+      }
+      if (seen.has(queue)) continue;
+      seen.add(queue);
+      for (const next of edges.get(queue) ?? []) stack.push(next);
+    }
+    if (cycle) {
+      this.logger?.warn(
+        {
+          event: "dependency-cycle",
+          queue: subscriber.queue,
+          consumer: subscriber.consumerId,
+          waitForQueues: subscriber.waitForQueues,
+        },
+        "Dependency cycle detected; gated messages will wait forever unless a timeout is configured",
+      );
+    }
+  }
+
   private async fillSubscriber(subscriber: Subscriber): Promise<void> {
     // One atomic consume per pass, capped by prefetch. Loop while a full
     // batch arrives: the HTTP count cap may sit below the prefetch.
@@ -242,6 +291,9 @@ export class SubscriptionManager {
           noExpiry: true,
           ...(subscriber.waitForQueues.length > 0
             ? { waitForQueues: subscriber.waitForQueues }
+            : {}),
+          ...(subscriber.waitForQueuesTimeoutMs > 0
+            ? { waitForQueuesTimeoutMs: subscriber.waitForQueuesTimeoutMs }
             : {}),
         });
       } catch (err) {

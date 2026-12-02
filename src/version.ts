@@ -1,0 +1,23 @@
+/**
+ * Server version advertised by `/capabilities` and the liveness probe.
+ * Keep in sync with package.json when releasing.
+ */
+export const SERVER_VERSION = "3.5.0";
+
+/** Machine-readable feature set, so clients never have to sniff errors. */
+export const CAPABILITIES = {
+  /** Broker-enforced cross-queue dependency gate. */
+  waitForQueues: true,
+  /** Optional timeout that releases a stuck dependency gate. */
+  waitForQueuesTimeout: true,
+  /** Delivery-count cap with a dead-letter queue. */
+  deadLetterQueue: true,
+  /** Publish upsert and `onConflict: "skip"`. */
+  upsert: true,
+  /** Reset a waiting message's TTL. */
+  messageTtl: true,
+  /** Persistent push consumers over WebSocket. */
+  websocketSubscribe: true,
+} as const;
+
+export type Capabilities = typeof CAPABILITIES;

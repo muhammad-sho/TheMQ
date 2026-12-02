@@ -332,7 +332,7 @@ describe("broker HTTP auth", () => {
     const { REDIS_URL } = await import("./helpers.js");
     const config = loadConfig({
       AUTH_DISABLED: "false",
-      API_TOKEN: "s3cret",
+      API_TOKEN: "s3cret-0123456789ab",
       API_PORT: "0",
       REDIS_URL,
       REDIS_KEY_PREFIX: prefix,
@@ -350,7 +350,9 @@ describe("broker HTTP auth", () => {
   it("requires a bearer token outside /health/*", async () => {
     let res = await fetch(`${base}/queues`);
     expect(res.status).toBe(401);
-    res = await fetch(`${base}/queues`, { headers: { authorization: "Bearer s3cret" } });
+    res = await fetch(`${base}/queues`, {
+      headers: { authorization: "Bearer s3cret-0123456789ab" },
+    });
     expect(res.status).toBe(200);
     const live = await fetch(`${base}/health/live`);
     expect(live.status).toBe(200);

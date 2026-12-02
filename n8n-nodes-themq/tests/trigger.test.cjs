@@ -1,0 +1,186 @@
+"use strict";
+
+const assert = require("node:assert/strict");
+const test = require("node:test");
+const { WebSocketServer } = require("ws");
+const { TheMqTrigger } = require("../dist/nodes/TheMqTrigger/TheMqTrigger.node.js");
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+/** Start a tiny TheMQ-shaped WebSocket server. */
+async function startServer() {
+  const hellos = [];
+  const settles = [];
+  const wss = new WebSocketServer({ port: 0, host: "127.0.0.1" });
+  wss.on("connection", (socket) => {
+    socket.on("message", (raw) => {
+      let msg;
+      try {
+        msg = JSON.parse(raw.toString());
+      } catch {
+        return;
+      }
+      if (msg.action === "hello") {
+        hellos.push(msg);
+        // Deliver before ready so the trigger buffers it as "early".
+        socket.send(
+          JSON.stringify({
+            type: "message",
+            id: "m1",
+            queue: "q",
+            consumerId: msg.consumerId || "c1",
+            data: { hello: "world" },
+            deliveryCount: 1,
+            redelivered: false,
+            dependencyTimedOut: false,
+            visibleAt: 0,
+          }),
+        );
+        socket.send(
+          JSON.stringify({
+            type: "ready",
+            queue: "q",
+            consumerId: msg.consumerId || "c1",
+            prefetch: msg.prefetch || 1,
+          }),
+        );
+      } else if (msg.action === "ack" || msg.action === "requeue") {
+        settles.push(msg);
+        socket.send(
+          JSON.stringify(
+            msg.action === "ack"
+              ? { type: "acked", id: msg.id, deliveries: 1 }
+              : {
+                  type: "requeued",
+                  id: msg.id,
+                  requeued: true,
+                  deadLettered: false,
+                  state: "ready",
+                  availableAt: 0,
+                  deliveries: 1,
+                },
+          ),
+        );
+      }
+    });
+  });
+  await new Promise((resolve) => wss.once("listening", resolve));
+  const address = wss.address();
+  const port = typeof address === "object" && address ? address.port : 0;
+  return { wss, port, hellos, settles };
+}
+
+function context(baseUrl, options, emitted, mode = "manual") {
+  return {
+    getNodeParameter: (name, _index, fallback) => {
+      if (name === "queue") return "q";
+      if (name === "options") return options;
+      return fallback;
+    },
+    getNode: () => ({
+      name: "TheMQ Trigger",
+      type: "theMqTrigger",
+      typeVersion: 1,
+      position: [0, 0],
+      parameters: {},
+    }),
+    getWorkflow: () => ({ id: "wf1" }),
+    getCredentials: async () => ({ baseUrl, apiToken: "0123456789abcdef" }),
+    getMode: () => mode,
+    emit: (items, hook, runPromise) => {
+      emitted.push(items);
+      // LaterMessageNode: no later settlement -> let execution end success.
+      if (hook) hook.resolve({});
+      if (runPromise) runPromise.resolve({ data: { resultData: {} } });
+    },
+    emitError: () => {},
+    logger: { error: () => {}, warn: () => {} },
+    helpers: {
+      requestWithAuthentication: { call: async () => ({}) },
+      createDeferredPromise: deferred,
+    },
+  };
+}
+
+test("manual trigger emits one message and acknowledges it", async () => {
+  const server = await startServer();
+  const emitted = [];
+  try {
+    const trigger = new TheMqTrigger();
+    const ctx = context(
+      `http://127.0.0.1:${server.port}`,
+      { acknowledge: "immediately" },
+      emitted,
+      "manual",
+    );
+    const response = await trigger.trigger.call(ctx);
+    await response.manualTriggerFunction();
+    assert.equal(emitted.length, 1);
+    assert.equal(emitted[0][0][0].json.messageId, "m1");
+    assert.equal(
+      server.settles.some((s) => s.action === "ack" && s.id === "m1"),
+      true,
+    );
+  } finally {
+    server.wss.close();
+  }
+});
+
+test("waitForQueues is forwarded in hello", async () => {
+  const server = await startServer();
+  const emitted = [];
+  try {
+    const trigger = new TheMqTrigger();
+    const ctx = context(
+      `http://127.0.0.1:${server.port}`,
+      { acknowledge: "immediately", waitForQueues: "fallback, audit" },
+      emitted,
+      "production",
+    );
+    const response = await trigger.trigger.call(ctx);
+    await new Promise((r) => setTimeout(r, 50));
+    await response.closeFunction();
+    const hello = server.hellos[0];
+    assert.ok(hello, "hello received");
+    assert.deepEqual(hello.waitForQueues, ["fallback", "audit"]);
+  } finally {
+    server.wss.close();
+  }
+});
+
+test("laterMessageNode acknowledges on a successful run", async () => {
+  const server = await startServer();
+  const emitted = [];
+  try {
+    const trigger = new TheMqTrigger();
+    const ctx = context(
+      `http://127.0.0.1:${server.port}`,
+      { acknowledge: "laterMessageNode", maxConcurrentExecutions: 1 },
+      emitted,
+      "production",
+    );
+    const response = await trigger.trigger.call(ctx);
+    await new Promise((r) => setTimeout(r, 50));
+    await response.closeFunction();
+    assert.ok(
+      server.settles.some((s) => s.action === "ack" && s.id === "m1"),
+      "acked",
+    );
+  } finally {
+    server.wss.close();
+  }
+});
+
+test("rejects a self dependency in Wait for Queues", async () => {
+  const trigger = new TheMqTrigger();
+  const ctx = context("http://127.0.0.1:1", { waitForQueues: "q" }, [], "production");
+  await assert.rejects(trigger.trigger.call(ctx), /cannot include "q"/);
+});

@@ -1,7 +1,7 @@
 import type { Redis } from "ioredis";
 import { ApiError, classifyBackendError } from "../api/errors.js";
 import { generateConsumerId } from "./ids.js";
-import { escapeGlob, messageKey, pendingKey, queueKeys } from "./keys.js";
+import { escapeGlob, messageKey, pendingKey, queueKeys, type QueueKeys } from "./keys.js";
 import {
   ACK_SCRIPT,
   CANCEL_CONSUMER_SCRIPT,
@@ -30,6 +30,8 @@ import {
   LEASE_TIMEOUT_MIN_MS,
   PREFETCH_MAX,
   WAIT_FOR_QUEUES_MAX,
+  WAIT_FOR_QUEUES_TIMEOUT_MAX_MS,
+  WAIT_FOR_QUEUES_TIMEOUT_MIN_MS,
 } from "./types.js";
 
 export interface BrokerOptions {
@@ -38,6 +40,14 @@ export interface BrokerOptions {
   defaultPrefetch: number;
   maxConsumeCount: number;
   maxMessageBytes: number;
+  /** Max waiting + unacked messages per queue (0 = unlimited). */
+  maxQueueLength: number;
+  /** Delivery attempts before dead-lettering (0 = retry forever). */
+  maxDeliveryAttempts: number;
+  /** Destination queue for exhausted messages (required when capping). */
+  deadLetterQueue?: string | undefined;
+  /** Default dependency-wait timeout in ms (0 = wait forever). */
+  defaultWaitForQueuesTimeoutMs: number;
 }
 
 export interface PublishOptions {
@@ -96,6 +106,11 @@ export interface ConsumeOptions {
    * Checked atomically at delivery time, so no client polling is needed.
    */
   waitForQueues?: string[] | undefined;
+  /**
+   * Release a gated message after this many ms even if a dependency
+   * still holds it (0/undefined uses the server default; 0 = forever).
+   */
+  waitForQueuesTimeoutMs?: number | undefined;
 }
 
 export interface RequeueOptions {
@@ -108,7 +123,10 @@ export interface RequeueOptions {
 export interface RequeuedMessage {
   id: string;
   queue: string;
+  /** False when the retry cap sent the message to the dead-letter queue. */
   requeued: boolean;
+  /** True when the message moved to the dead-letter queue. */
+  deadLettered: boolean;
   state: MessageState;
   availableAt: number;
   deliveries: number;
@@ -119,12 +137,14 @@ type ScriptCaller = (...args: Array<string | number>) => Promise<unknown>;
 /** Bounds for monitoring reads so fleet size never drives reply size. */
 const MAX_LIST_QUEUES = 1000;
 const MAX_LIST_CONSUMERS = 1000;
+/** Safety cap for sweeper/recovery queue enumeration. */
+const MAX_KNOWN_QUEUES = 10_000;
 /** SCAN batch size for queue deletion and consumer cancellation. */
 const SCAN_COUNT = 500;
 /** SCAN rounds per delete-queue attempt before returning PARTIAL. */
 const DELETE_MAX_ITERS = 200;
 /** Delete-queue retry budget while consumers drain. */
-const DELETE_MAX_ATTEMPTS = 5;
+const DELETE_MAX_ATTEMPTS = 10;
 /** Cancel-consumer page bound so a giant consumer set cannot loop forever. */
 const CANCEL_MAX_PAGES = 100;
 /** Orphan-recovery page bound (same shape as consumer cancellation). */
@@ -159,6 +179,17 @@ function asNumber(value: unknown, script: string): number {
     throw ApiError.internal(`Unexpected reply from ${script}.`);
   }
   return num;
+}
+
+/** Parse a numeric hash field; missing is 0, corrupt data is an internal error. */
+function numberField(record: Record<string, string>, field: string, script: string): number {
+  const raw = record[field];
+  if (raw === undefined || raw === "") return 0;
+  const value = Number(raw);
+  if (!Number.isFinite(value)) {
+    throw ApiError.internal(`Corrupt ${field} in backend (${script}).`);
+  }
+  return value;
 }
 
 /** Unwrap ioredis pipeline [err, value] tuples into values. */
@@ -258,12 +289,17 @@ function parseMessageHash(record: Record<string, string>, queue: string): Broker
     data,
     state: stateRaw,
     consumerId: consumer === "" ? null : consumer,
-    deliveryCount: Number(record["deliveries"] ?? "0"),
-    availableAt: Number(record["availableAt"] ?? "0"),
-    visibleAt: Number(record["visibleAt"] ?? "0"),
-    createdAt: Number(record["createdAt"] ?? "0"),
-    updatedAt: Number(record["updatedAt"] ?? "0"),
+    deliveryCount: numberField(record, "deliveries", "message"),
+    availableAt: numberField(record, "availableAt", "message"),
+    visibleAt: numberField(record, "visibleAt", "message"),
+    createdAt: numberField(record, "createdAt", "message"),
+    updatedAt: numberField(record, "updatedAt", "message"),
   };
+}
+
+/** Keys for the optional dead-letter queue (empty strings disable it). */
+function deadLetterKeys(prefix: string, queue: string | undefined): QueueKeys | undefined {
+  return queue === undefined ? undefined : queueKeys(prefix, queue);
 }
 
 /**
@@ -281,15 +317,15 @@ export class BrokerService {
   ) {
     this.register("themqDeclare", DECLARE_SCRIPT, 2);
     this.register("themqDeleteQueue", DELETE_QUEUE_SCRIPT, 6);
-    this.register("themqPublish", PUBLISH_SCRIPT, 5);
-    this.register("themqConsume", CONSUME_SCRIPT, 7);
+    this.register("themqPublish", PUBLISH_SCRIPT, 6);
+    this.register("themqConsume", CONSUME_SCRIPT, 10);
     this.register("themqAck", ACK_SCRIPT, 3);
-    this.register("themqRequeue", REQUEUE_SCRIPT, 5);
+    this.register("themqRequeue", REQUEUE_SCRIPT, 8);
     this.register("themqDeleteMessage", DELETE_MESSAGE_SCRIPT, 4);
     this.register("themqSetTtl", SET_TTL_SCRIPT, 4);
     this.register("themqCancelConsumer", CANCEL_CONSUMER_SCRIPT, 5);
     this.register("themqRecoverOrphans", RECOVER_ORPHANS_SCRIPT, 5);
-    this.register("themqSweep", SWEEP_SCRIPT, 4);
+    this.register("themqSweep", SWEEP_SCRIPT, 7);
     this.register("themqStats", STATS_SCRIPT, 6);
   }
 
@@ -360,10 +396,28 @@ export class BrokerService {
     }
   }
 
+  /** Page a Redis set without ever loading it whole. */
+  private async scanSet(key: string, limit: number): Promise<string[]> {
+    const out: string[] = [];
+    let cursor = "0";
+    do {
+      const [next, batch] = await this.redis.sscan(key, cursor, "COUNT", SCAN_COUNT);
+      cursor = next;
+      for (const value of batch) {
+        out.push(value);
+        if (out.length >= limit) return out;
+      }
+    } while (cursor !== "0");
+    return out;
+  }
+
   async listQueues(): Promise<QueueSummary[]> {
-    // Bounded pipeline: monitoring must not grow with fleet size.
+    // Bounded SCAN pipeline: monitoring must not grow with fleet size.
     try {
-      const names = await this.redis.smembers(queueKeys(this.options.prefix, "").registry);
+      const names = await this.scanSet(
+        queueKeys(this.options.prefix, "").registry,
+        MAX_LIST_QUEUES,
+      );
       const sorted = [...names].sort();
       if (sorted.length === 0) return [];
       const shown = sorted.slice(0, MAX_LIST_QUEUES);
@@ -422,16 +476,27 @@ export class BrokerService {
     const ready = asNumber(parts[1], "stats");
     const delayed = asNumber(parts[2], "stats");
     const unacked = asNumber(parts[3], "stats");
-    const consumersFlat = asArray(parts[4], "stats");
+    const consumerCount = asNumber(parts[4], "stats");
     const meta = flatToRecord(parts[5], "stats");
     const ids: string[] = [];
     const prefetches = new Map<string, number>();
-    // Bounded like listQueues.
-    for (let i = 0; i + 1 < consumersFlat.length && ids.length < MAX_LIST_CONSUMERS; i += 2) {
-      const id = asString(consumersFlat[i], "stats");
-      const prefetch = asNumber(consumersFlat[i + 1], "stats");
-      ids.push(id);
-      prefetches.set(id, prefetch);
+    // Page the consumer hash instead of loading it whole.
+    if (consumerCount > 0) {
+      try {
+        let cursor = "0";
+        do {
+          const [next, flat] = await this.redis.hscan(keys.consumers, cursor, "COUNT", SCAN_COUNT);
+          cursor = next;
+          for (let i = 0; i + 1 < flat.length && ids.length < MAX_LIST_CONSUMERS; i += 2) {
+            const id = asString(flat[i], "stats");
+            const prefetch = asNumber(flat[i + 1], "stats");
+            ids.push(id);
+            prefetches.set(id, prefetch);
+          }
+        } while (cursor !== "0" && ids.length < MAX_LIST_CONSUMERS);
+      } catch (err) {
+        throw classifyBackendError(err, "inspect queue");
+      }
     }
     let consumers: ConsumerInfo[] = ids.map((id) => ({
       id,
@@ -465,13 +530,14 @@ export class BrokerService {
       delayed,
       unacked,
       consumers,
-      published: Number(meta["published"] ?? "0"),
-      delivered: Number(meta["delivered"] ?? "0"),
-      acked: Number(meta["acked"] ?? "0"),
-      requeued: Number(meta["requeued"] ?? "0"),
-      deleted: Number(meta["deleted"] ?? "0"),
-      updated: Number(meta["updated"] ?? "0"),
-      createdAt: Number(meta["createdAt"] ?? "0"),
+      published: numberField(meta, "published", "stats"),
+      delivered: numberField(meta, "delivered", "stats"),
+      acked: numberField(meta, "acked", "stats"),
+      requeued: numberField(meta, "requeued", "stats"),
+      deleted: numberField(meta, "deleted", "stats"),
+      updated: numberField(meta, "updated", "stats"),
+      deadLettered: numberField(meta, "deadLettered", "stats"),
+      createdAt: numberField(meta, "createdAt", "stats"),
     };
   }
 
@@ -479,6 +545,7 @@ export class BrokerService {
   async deleteQueue(queue: string): Promise<void> {
     const keys = queueKeys(this.options.prefix, queue);
     const match = `${escapeGlob(keys.messagePrefix)}*`;
+    const pendingMatch = `${escapeGlob(keys.pendingPrefix)}*`;
     for (let attempt = 0; attempt < DELETE_MAX_ATTEMPTS; attempt += 1) {
       let reply: unknown;
       try {
@@ -491,7 +558,7 @@ export class BrokerService {
           keys.consumers,
           queue,
           match,
-          keys.pendingPrefix,
+          pendingMatch,
           SCAN_COUNT,
           DELETE_MAX_ITERS,
         ]);
@@ -526,6 +593,7 @@ export class BrokerService {
         keys.ready,
         keys.delayed,
         messageKey(keys, id),
+        keys.unacked,
         queue,
         id,
         dataJson,
@@ -533,12 +601,19 @@ export class BrokerService {
         now,
         opts.upsert === true ? 1 : 0,
         opts.onConflict === "skip" ? "skip" : "error",
+        this.options.maxQueueLength,
       ]);
     } catch (err) {
       throw classifyBackendError(err, "publish message");
     }
     const parts = asArray(reply, "publish");
     const status = asString(parts[0], "publish");
+    if (status === "FULL") {
+      throw ApiError.serviceUnavailable(
+        `Queue '${queue}' is full (MAX_QUEUE_LENGTH=${String(this.options.maxQueueLength)}).`,
+        undefined,
+      );
+    }
     if (status === "SKIPPED") {
       // Untouched by definition: no counters moved, no lease changed, so
       // no change notification either.
@@ -614,6 +689,15 @@ export class BrokerService {
     const dependencyPrefixes = waitForQueues.map(
       (name) => queueKeys(this.options.prefix, name).messagePrefix,
     );
+    const waitTimeoutMs = (() => {
+      const raw = opts.waitForQueuesTimeoutMs ?? this.options.defaultWaitForQueuesTimeoutMs;
+      if (!Number.isFinite(raw) || raw <= 0) return 0;
+      return Math.min(
+        Math.max(Math.trunc(raw), WAIT_FOR_QUEUES_TIMEOUT_MIN_MS),
+        WAIT_FOR_QUEUES_TIMEOUT_MAX_MS,
+      );
+    })();
+    const dlq = deadLetterKeys(this.options.prefix, this.options.deadLetterQueue);
     const now = Date.now();
     let reply: unknown;
     try {
@@ -625,6 +709,9 @@ export class BrokerService {
         keys.unacked,
         keys.consumers,
         pendingKey(keys, consumerId),
+        dlq?.registry ?? "",
+        dlq?.meta ?? "",
+        dlq?.ready ?? "",
         queue,
         consumerId,
         count,
@@ -636,6 +723,10 @@ export class BrokerService {
         keys.pendingPrefix,
         this.options.defaultPrefetch,
         dependencyPrefixes.length,
+        waitTimeoutMs,
+        this.options.maxDeliveryAttempts,
+        this.options.deadLetterQueue ?? "",
+        dlq?.messagePrefix ?? "",
         ...dependencyPrefixes,
       ]);
     } catch (err) {
@@ -648,15 +739,17 @@ export class BrokerService {
     const delivered = asNumber(parts[1], "consume");
     const messages = [];
     for (let i = 0; i < delivered; i += 1) {
-      const id = asString(parts[3 + i * 3], "consume");
-      const data = decodePayload(asString(parts[3 + i * 3 + 1], "consume"));
-      const deliveries = asNumber(parts[3 + i * 3 + 2], "consume");
+      const base = 3 + i * 4;
+      const id = asString(parts[base], "consume");
+      const data = decodePayload(asString(parts[base + 1], "consume"));
+      const deliveries = asNumber(parts[base + 2], "consume");
       messages.push({
         id,
         queue,
         data,
         deliveryCount: deliveries,
         redelivered: deliveries > 1,
+        dependencyTimedOut: asNumber(parts[base + 3], "consume") === 1,
         // Deadline-free holds report no deadline (0), exactly like the
         // stored hash the script wrote.
         visibleAt: noExpiry ? 0 : now + visibilityMs,
@@ -692,6 +785,7 @@ export class BrokerService {
     const dataJson =
       opts.data === undefined ? "" : encodePayload(opts.data, this.options.maxMessageBytes);
     const availableAt = now + (opts.ttlMs ?? 0);
+    const dlq = deadLetterKeys(this.options.prefix, this.options.deadLetterQueue);
     let reply: unknown;
     try {
       reply = await this.call("themqRequeue", [
@@ -700,17 +794,27 @@ export class BrokerService {
         keys.delayed,
         keys.unacked,
         messageKey(keys, id),
+        dlq?.registry ?? "",
+        dlq?.meta ?? "",
+        dlq?.ready ?? "",
         id,
         now,
         keys.pendingPrefix,
         dataJson,
         availableAt,
+        queue,
+        this.options.maxDeliveryAttempts,
+        this.options.deadLetterQueue ?? "",
+        dlq?.messagePrefix ?? "",
       ]);
     } catch (err) {
       throw classifyBackendError(err, "requeue message");
     }
     const settled = this.settledRequeue(reply, queue, id);
     this.notifyChanged(queue);
+    if (settled.deadLettered && this.options.deadLetterQueue !== undefined) {
+      this.notifyChanged(this.options.deadLetterQueue);
+    }
     return settled;
   }
 
@@ -726,8 +830,21 @@ export class BrokerService {
   }
 
   private settledRequeue(reply: unknown, queue: string, id: string): RequeuedMessage {
-    const parts = settleReply(reply, "requeue", queue, id, "requeue");
-    const state = asString(parts[2], "requeue");
+    const parts = asArray(reply, "requeue");
+    if (asString(parts[0], "requeue") === "DLQ") {
+      return {
+        id,
+        queue,
+        requeued: false,
+        deadLettered: true,
+        // The copy is ready in the dead-letter queue.
+        state: "ready",
+        availableAt: Date.now(),
+        deliveries: asNumber(parts[1], "requeue"),
+      };
+    }
+    const settled = settleReply(reply, "requeue", queue, id, "requeue");
+    const state = asString(settled[2], "requeue");
     if (!isMessageState(state) || (state !== "ready" && state !== "delayed")) {
       throw ApiError.internal("Unexpected reply from requeue.");
     }
@@ -735,9 +852,10 @@ export class BrokerService {
       id,
       queue,
       requeued: true,
+      deadLettered: false,
       state,
-      availableAt: asNumber(parts[3], "requeue"),
-      deliveries: asNumber(parts[1], "requeue"),
+      availableAt: asNumber(settled[3], "requeue"),
+      deliveries: asNumber(settled[1], "requeue"),
     };
   }
 
@@ -871,24 +989,38 @@ export class BrokerService {
   }
 
   /** Promote due + reclaim expired leases for one queue. */
-  async sweep(queue: string): Promise<{ promoted: number; reclaimed: number }> {
+  async sweep(
+    queue: string,
+  ): Promise<{ promoted: number; reclaimed: number; deadLettered: number }> {
     const keys = queueKeys(this.options.prefix, queue);
+    const dlq = deadLetterKeys(this.options.prefix, this.options.deadLetterQueue);
     try {
       const reply = await this.call("themqSweep", [
         keys.meta,
         keys.ready,
         keys.delayed,
         keys.unacked,
+        dlq?.registry ?? "",
+        dlq?.meta ?? "",
+        dlq?.ready ?? "",
         Date.now(),
         SCAN_COUNT,
         keys.pendingPrefix,
         keys.messagePrefix,
+        this.options.maxDeliveryAttempts,
+        this.options.deadLetterQueue ?? "",
+        dlq?.messagePrefix ?? "",
+        queue,
       ]);
       const parts = asArray(reply, "sweep");
       const promoted = asNumber(parts[1], "sweep");
       const reclaimed = asNumber(parts[2], "sweep");
-      if (promoted + reclaimed > 0) this.notifyChanged(queue);
-      return { promoted, reclaimed };
+      const deadLettered = asNumber(parts[3], "sweep");
+      if (promoted + reclaimed + deadLettered > 0) this.notifyChanged(queue);
+      if (deadLettered > 0 && this.options.deadLetterQueue !== undefined) {
+        this.notifyChanged(this.options.deadLetterQueue);
+      }
+      return { promoted, reclaimed, deadLettered };
     } catch (err) {
       throw classifyBackendError(err, "sweep queue");
     }
@@ -896,7 +1028,7 @@ export class BrokerService {
 
   async knownQueues(): Promise<string[]> {
     try {
-      return await this.redis.smembers(queueKeys(this.options.prefix, "").registry);
+      return await this.scanSet(queueKeys(this.options.prefix, "").registry, MAX_KNOWN_QUEUES);
     } catch (err) {
       throw classifyBackendError(err, "list queues");
     }

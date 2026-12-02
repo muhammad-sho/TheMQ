@@ -13,6 +13,12 @@ process.on("unhandledRejection", (reason) => {
   process.exit(1);
 });
 
+process.on("uncaughtException", (err) => {
+  // Node would exit anyway; log first so the cause reaches the operator.
+  console.error("Uncaught exception:", err);
+  process.exit(1);
+});
+
 main().catch((err: unknown) => {
   console.error(err instanceof Error ? err.message : err);
   process.exitCode = 1;

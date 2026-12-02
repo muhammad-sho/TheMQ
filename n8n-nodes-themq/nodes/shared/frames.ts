@@ -6,6 +6,7 @@ export interface DeliveredMessage {
   data: unknown;
   deliveryCount: number;
   redelivered: boolean;
+  dependencyTimedOut: boolean;
 }
 
 /** Narrow an unknown frame field to a string (never stringifies objects). */
@@ -40,5 +41,6 @@ export function parseDeliveredMessage(frame: IDataObject): DeliveredMessage | un
     data: frame["data"],
     deliveryCount: typeof frame["deliveryCount"] === "number" ? frame["deliveryCount"] : 1,
     redelivered: frame["redelivered"] === true,
+    dependencyTimedOut: frame["dependencyTimedOut"] === true,
   };
 }

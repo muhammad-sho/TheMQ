@@ -9,7 +9,37 @@ import { PENDING_SUFFIX } from "./keys.js";
 /** Initialize the per-queue counters hash (createdAt supplied by caller). */
 const META_HELPERS = `
 local function init_meta(meta, createdAt)
-  redis.call('HSET', meta, 'createdAt', createdAt, 'published', 0, 'delivered', 0, 'acked', 0, 'requeued', 0, 'deleted', 0, 'updated', 0)
+  redis.call('HSET', meta, 'createdAt', createdAt, 'published', 0, 'delivered', 0, 'acked', 0, 'requeued', 0, 'deleted', 0, 'updated', 0, 'deadLettered', 0)
+end
+`;
+
+/**
+ * Move one message to the dead-letter queue when retries are exhausted.
+ * The destination message keeps the payload and delivery count; its id
+ * is namespaced with the source queue so one DLQ can serve many queues.
+ * Assumes the source pending/unacked entries were already removed.
+ */
+const DEAD_LETTER_HELPER = `
+local function dead_letter(msgKey, id, queue, meta, dlqRegistry, dlqMeta, dlqReady, dlqQueue, dlqMsgPrefix, now)
+  local data = redis.call('HGET', msgKey, 'data')
+  local deliveries = redis.call('HGET', msgKey, 'deliveries') or '0'
+  local createdAt = redis.call('HGET', msgKey, 'createdAt') or now
+  local destId = queue .. ':' .. id
+  if redis.call('SISMEMBER', dlqRegistry, dlqQueue) == 0 then
+    redis.call('SADD', dlqRegistry, dlqQueue)
+  end
+  if redis.call('EXISTS', dlqMeta) == 0 then
+    init_meta(dlqMeta, now)
+  end
+  local destKey = dlqMsgPrefix .. destId
+  redis.call('HSET', destKey,
+    'id', destId, 'queue', dlqQueue, 'data', data or 'null', 'state', 'ready',
+    'consumer', '', 'deliveries', deliveries, 'availableAt', now, 'visibleAt', 0,
+    'createdAt', createdAt, 'updatedAt', now, 'waitSince', 0)
+  redis.call('RPUSH', dlqReady, destId)
+  redis.call('HINCRBY', dlqMeta, 'published', 1)
+  redis.call('DEL', msgKey)
+  redis.call('HINCRBY', meta, 'deadLettered', 1)
 end
 `;
 
@@ -41,15 +71,17 @@ local function promote_due(ready, delayed, msgPrefix, now, scan)
     redis.call('ZREM', delayed, id)
     local m = msgPrefix .. id
     if redis.call('EXISTS', m) == 1 then
-      redis.call('HSET', m, 'state', 'ready', 'availableAt', now, 'updatedAt', now)
+      redis.call('HSET', m, 'state', 'ready', 'availableAt', now, 'updatedAt', now, 'waitSince', 0)
       redis.call('RPUSH', ready, id)
       promoted = promoted + 1
     end
   end
   return promoted
 end
-local function reclaim_expired(meta, ready, unacked, msgPrefix, pendPrefix, now, scan)
+local function reclaim_expired(meta, ready, unacked, msgPrefix, pendPrefix, now, scan,
+    maxAttempts, dlqRegistry, dlqMeta, dlqReady, dlqQueue, dlqMsgPrefix, queue)
   local reclaimed = 0
+  local dead = 0
   local expired = redis.call('ZRANGEBYSCORE', unacked, 0, now, 'LIMIT', 0, scan)
   for _, id in ipairs(expired) do
     redis.call('ZREM', unacked, id)
@@ -59,15 +91,22 @@ local function reclaim_expired(meta, ready, unacked, msgPrefix, pendPrefix, now,
       redis.call('SREM', pendPrefix .. owner .. '${PENDING_SUFFIX}', id)
     end
     if redis.call('EXISTS', m) == 1 then
-      redis.call('HSET', m, 'state', 'ready', 'consumer', '', 'visibleAt', 0, 'updatedAt', now)
-      redis.call('RPUSH', ready, id)
-      reclaimed = reclaimed + 1
+      local deliveries = tonumber(redis.call('HGET', m, 'deliveries')) or 0
+      if maxAttempts > 0 and deliveries >= maxAttempts and dlqQueue ~= '' then
+        dead_letter(m, id, queue, meta, dlqRegistry, dlqMeta, dlqReady, dlqQueue, dlqMsgPrefix, now)
+        dead = dead + 1
+      else
+        redis.call('HSET', m, 'state', 'ready', 'consumer', '', 'visibleAt', 0,
+          'updatedAt', now, 'waitSince', 0)
+        redis.call('RPUSH', ready, id)
+        reclaimed = reclaimed + 1
+      end
     end
   end
   if reclaimed > 0 then
     redis.call('HINCRBY', meta, 'requeued', reclaimed)
   end
-  return reclaimed
+  return reclaimed, dead
 end
 `;
 
@@ -75,29 +114,33 @@ end
  * Delete a queue and every message in it. Concurrent publishes land
  * fully before the script (removed) or fully after it (consistent queue).
  * KEYS: registry, meta, ready, delayed, unacked, consumers
- * ARGV: queue, msgMatch, pendPrefix, scanCount, maxIters
+ * ARGV: queue, msgMatch, pendMatch, scanCount, maxIters
  * Returns {'OK'} | {'NOT_FOUND'} | {'PARTIAL'} (retry; passes converge).
  */
 export const DELETE_QUEUE_SCRIPT = `
 if redis.call('SISMEMBER', KEYS[1], ARGV[1]) == 0 then
   return {'NOT_FOUND'}
 end
-local cursor = '0'
-local iters = 0
-local maxIters = tonumber(ARGV[5])
-repeat
-  local res = redis.call('SCAN', cursor, 'MATCH', ARGV[2], 'COUNT', tonumber(ARGV[4]))
-  cursor = res[1]
-  if #res[2] > 0 then
-    redis.call('UNLINK', unpack(res[2]))
-  end
-  iters = iters + 1
-until cursor == '0' or iters >= maxIters
-if cursor ~= '0' then
+local function drain(match)
+  local cursor = '0'
+  local iters = 0
+  repeat
+    local res = redis.call('SCAN', cursor, 'MATCH', match, 'COUNT', tonumber(ARGV[4]))
+    cursor = res[1]
+    if #res[2] > 0 then
+      redis.call('UNLINK', unpack(res[2]))
+    end
+    iters = iters + 1
+  until cursor == '0' or iters >= tonumber(ARGV[5])
+  return cursor
+end
+-- Messages and per-consumer pending sets are both discovered by SCAN,
+-- never by loading an unbounded HKEYS/SMEMBERS reply.
+if drain(ARGV[2]) ~= '0' then
   return {'PARTIAL'}
 end
-for _, id in ipairs(redis.call('HKEYS', KEYS[6])) do
-  redis.call('UNLINK', ARGV[3] .. id .. '${PENDING_SUFFIX}')
+if drain(ARGV[3]) ~= '0' then
+  return {'PARTIAL'}
 end
 redis.call('UNLINK', KEYS[2], KEYS[3], KEYS[4], KEYS[5], KEYS[6])
 redis.call('SREM', KEYS[1], ARGV[1])
@@ -121,10 +164,14 @@ return 1
  * With onConflict=skip, an existing id (leased or not) is left untouched
  * and reported instead: {'SKIPPED', state, availableAt, createdAt,
  * deliveries}. No counters move and no lease changes.
- * KEYS: registry, meta, ready, delayed, msg
- * ARGV: queue, id, dataJson, availableAt, now, upsert, onConflict
+ * An upsert that stays ready keeps its FIFO position; one that moves to
+ * delayed (or back) is placed by its new availability.
+ * When maxQueueLength > 0 and the queue already holds that many messages
+ * (ready + delayed + unacked), a new id is rejected: {'FULL'}.
+ * KEYS: registry, meta, ready, delayed, msg, unacked
+ * ARGV: queue, id, dataJson, availableAt, now, upsert, onConflict, maxQueueLength
  * Returns {'OK', state, upserted, createdAt} | {'CONFLICT'} | {'LEASED'} |
- * {'SKIPPED', state, availableAt, createdAt, deliveries}.
+ * {'FULL'} | {'SKIPPED', state, availableAt, createdAt, deliveries}.
  */
 export const PUBLISH_SCRIPT = `${META_HELPERS}${WAITING_HELPERS}
 if redis.call('SISMEMBER', KEYS[1], ARGV[1]) == 0 then
@@ -139,7 +186,15 @@ local function skipped()
 end
 local exists = redis.call('EXISTS', KEYS[5])
 local upserted = 0
-if exists == 1 then
+if exists == 0 then
+  local maxLen = tonumber(ARGV[8]) or 0
+  if maxLen > 0 then
+    local depth = redis.call('LLEN', KEYS[3]) + redis.call('ZCARD', KEYS[4]) + redis.call('ZCARD', KEYS[6])
+    if depth >= maxLen then
+      return {'FULL'}
+    end
+  end
+else
   if ARGV[6] ~= '1' then
     if ARGV[7] == 'skip' then
       return skipped()
@@ -154,13 +209,33 @@ if exists == 1 then
     return {'LEASED'}
   end
   upserted = 1
-  remove_waiting(KEYS[3], KEYS[4], current, ARGV[2])
 end
-local state = place_waiting(KEYS[3], KEYS[4], ARGV[2], ARGV[4], ARGV[5])
+local state
+if exists == 1 then
+  local current = redis.call('HGET', KEYS[5], 'state')
+  if tonumber(ARGV[4]) <= tonumber(ARGV[5]) then
+    if current == 'ready' then
+      -- Position preserved: this is the same message, not a new arrival.
+      state = 'ready'
+    else
+      redis.call('ZREM', KEYS[4], ARGV[2])
+      redis.call('RPUSH', KEYS[3], ARGV[2])
+      state = 'ready'
+    end
+  else
+    if current == 'ready' then
+      redis.call('LREM', KEYS[3], 0, ARGV[2])
+    end
+    redis.call('ZADD', KEYS[4], ARGV[4], ARGV[2])
+    state = 'delayed'
+  end
+else
+  state = place_waiting(KEYS[3], KEYS[4], ARGV[2], ARGV[4], ARGV[5])
+end
 redis.call('HSET', KEYS[5],
   'id', ARGV[2], 'queue', ARGV[1], 'data', ARGV[3], 'state', state,
   'consumer', '', 'deliveries', 0, 'availableAt', ARGV[4], 'visibleAt', 0,
-  'updatedAt', ARGV[5])
+  'updatedAt', ARGV[5], 'waitSince', 0)
 local createdAt = ARGV[5]
 if exists == 1 then
   createdAt = redis.call('HGET', KEYS[5], 'createdAt')
@@ -180,18 +255,22 @@ return {'OK', state, upserted, createdAt}
  * Leases without a deadline (visibilityMs < 0) are held RabbitMQ-style:
  * the message stays leased until it is acked, requeued, or its
  * consumer disconnects — it can never expire.
- * KEYS: registry, meta, ready, delayed, unacked, consumers, pending
+ * KEYS: registry, meta, ready, delayed, unacked, consumers, pending,
+ *       dlqRegistry, dlqMeta, dlqReady
  * ARGV: queue, consumer, count, prefetch(-1 = keep), visibilityMs
  *       (-1 = no deadline), now, maxScan, msgPrefix, pendPrefix,
- *       defaultPrefetch, depCount, depMsgPrefix...
- * Returns {'NOT_FOUND'} | {'OK', delivered, outstanding, id, data, deliveries, ...}.
+ *       defaultPrefetch, depCount, depTimeoutMs(0 = forever),
+ *       maxAttempts, dlqQueue('' = disabled), dlqMsgPrefix, depMsgPrefix...
+ * Returns {'NOT_FOUND'} | {'OK', delivered, outstanding, id, data, deliveries, timedOut, ...}.
  *
  * A candidate whose id still exists in any dependency queue is put back
  * at the head of the ready list and delivery stops, preserving FIFO. The
  * message is never leased while it waits, so it does not consume prefetch
- * capacity and cannot expire.
+ * capacity and cannot expire. `depTimeoutMs` optionally releases the gate
+ * (with timedOut=1) so a missing/cyclic dependency can never wedge the
+ * queue forever.
  */
-export const CONSUME_SCRIPT = `${QUEUE_SCAN_HELPERS}
+export const CONSUME_SCRIPT = `${META_HELPERS}${DEAD_LETTER_HELPER}${QUEUE_SCAN_HELPERS}
 if redis.call('SISMEMBER', KEYS[1], ARGV[1]) == 0 then
   return {'NOT_FOUND'}
 end
@@ -200,6 +279,10 @@ local scan = tonumber(ARGV[7])
 local vis = tonumber(ARGV[5])
 local noExpiry = vis < 0
 local depCount = tonumber(ARGV[11]) or 0
+local depTimeout = tonumber(ARGV[12]) or 0
+local maxAttempts = tonumber(ARGV[13]) or 0
+local dlqQueue = ARGV[14]
+local dlqMsgPrefix = ARGV[15]
 -- Deadline-free leases score +inf so the reclaim scans below
 -- (ZRANGEBYSCORE 0 now) can never match them.
 local deadline = noExpiry and 'inf' or (now + vis)
@@ -213,13 +296,14 @@ else
   -- One-off reads use the default cap without storing a registry entry.
   local current = redis.call('HGET', KEYS[6], ARGV[2])
   if current then
-    effPrefetch = tonumber(current)
+    effPrefetch = tonumber(current) or tonumber(ARGV[10])
   else
     effPrefetch = tonumber(ARGV[10])
   end
 end
 promote_due(KEYS[3], KEYS[4], ARGV[8], now, scan)
-reclaim_expired(KEYS[2], KEYS[3], KEYS[5], ARGV[8], ARGV[9], now, scan)
+local _, dead = reclaim_expired(KEYS[2], KEYS[3], KEYS[5], ARGV[8], ARGV[9], now, scan,
+  maxAttempts, KEYS[8], KEYS[9], KEYS[10], dlqQueue, dlqMsgPrefix, ARGV[1])
 local outstanding = redis.call('SCARD', KEYS[7])
 local allowed = math.min(tonumber(ARGV[3]), effPrefetch - outstanding)
 if allowed <= 0 then
@@ -236,16 +320,29 @@ for i = 1, allowed do
   if redis.call('EXISTS', m) == 1 and redis.call('HGET', m, 'state') == 'ready' then
     local blocked = false
     for d = 1, depCount do
-      if redis.call('EXISTS', ARGV[11 + d] .. id) == 1 then
+      if redis.call('EXISTS', ARGV[15 + d] .. id) == 1 then
         blocked = true
         break
       end
     end
+    local timedOut = 0
     if blocked then
-      -- Keep the oldest message first and stop: a dependency may only
-      -- clear asynchronously, and skipping would break FIFO delivery.
-      redis.call('LPUSH', KEYS[3], id)
-      break
+      local since = tonumber(redis.call('HGET', m, 'waitSince')) or 0
+      if since == 0 then
+        since = now
+        redis.call('HSET', m, 'waitSince', now)
+      end
+      if depTimeout > 0 and (now - since) >= depTimeout then
+        timedOut = 1
+        redis.call('HSET', m, 'waitSince', 0)
+      else
+        -- Keep the oldest message first and stop: a dependency may only
+        -- clear asynchronously, and skipping would break FIFO delivery.
+        redis.call('LPUSH', KEYS[3], id)
+        break
+      end
+    else
+      redis.call('HSET', m, 'waitSince', 0)
     end
     local deliveries = redis.call('HINCRBY', m, 'deliveries', 1)
     redis.call('HSET', m, 'state', 'unacked', 'consumer', ARGV[2],
@@ -257,6 +354,7 @@ for i = 1, allowed do
     table.insert(out, id)
     table.insert(out, data)
     table.insert(out, deliveries)
+    table.insert(out, timedOut)
   end
 end
 redis.call('HINCRBY', KEYS[2], 'delivered', delivered)
@@ -291,15 +389,17 @@ return {'OK', deliveries or '0'}
 `;
 
 /**
- * Requeue one leased message. Plain callers get today's tail requeue;
- * passing data and/or a later availableAt requeues on those terms
- * instead (same id, delivery count preserved for the next delivery).
- * KEYS: meta, ready, delayed, unacked, msg
- * ARGV: id, now, pendPrefix, dataOrEmpty, availableAt
- * Returns {'OK', deliveries, next, availableAt} | {'NOT_FOUND'} |
- *         {'CONFLICT', state}.
+ * Requeue one leased message. Plain callers get a tail requeue; passing
+ * data and/or a later availableAt requeues on those terms instead (same
+ * id, delivery count preserved for the next delivery). When the retry
+ * cap is reached the message is moved to the dead-letter queue instead.
+ * KEYS: meta, ready, delayed, unacked, msg, dlqRegistry, dlqMeta, dlqReady
+ * ARGV: id, now, pendPrefix, dataOrEmpty, availableAt, queue,
+ *       maxAttempts, dlqQueue('' = disabled), dlqMsgPrefix
+ * Returns {'OK', deliveries, next, availableAt} | {'DLQ', deliveries} |
+ *         {'NOT_FOUND'} | {'CONFLICT', state}.
  */
-export const REQUEUE_SCRIPT = `${WAITING_HELPERS}
+export const REQUEUE_SCRIPT = `${META_HELPERS}${DEAD_LETTER_HELPER}${WAITING_HELPERS}
 if redis.call('EXISTS', KEYS[5]) == 0 then
   return {'NOT_FOUND'}
 end
@@ -308,19 +408,26 @@ if state ~= 'unacked' then
   return {'CONFLICT', state or ''}
 end
 local owner = redis.call('HGET', KEYS[5], 'consumer')
-local deliveries = redis.call('HGET', KEYS[5], 'deliveries')
+local deliveries = tonumber(redis.call('HGET', KEYS[5], 'deliveries')) or 0
 redis.call('ZREM', KEYS[4], ARGV[1])
 if owner and owner ~= '' then
   redis.call('SREM', ARGV[3] .. owner .. '${PENDING_SUFFIX}', ARGV[1])
+end
+local maxAttempts = tonumber(ARGV[7]) or 0
+local dlqQueue = ARGV[8]
+if maxAttempts > 0 and deliveries >= maxAttempts and dlqQueue ~= '' then
+  dead_letter(KEYS[5], ARGV[1], ARGV[6], KEYS[1], KEYS[6], KEYS[7], KEYS[8],
+    dlqQueue, ARGV[9], ARGV[2])
+  return {'DLQ', deliveries}
 end
 if ARGV[4] ~= '' then
   redis.call('HSET', KEYS[5], 'data', ARGV[4])
 end
 local next = place_waiting(KEYS[2], KEYS[3], ARGV[1], ARGV[5], ARGV[2])
 redis.call('HSET', KEYS[5], 'state', next, 'consumer', '', 'visibleAt', 0,
-  'availableAt', ARGV[5], 'updatedAt', ARGV[2])
+  'availableAt', ARGV[5], 'updatedAt', ARGV[2], 'waitSince', 0)
 redis.call('HINCRBY', KEYS[1], 'requeued', 1)
-return {'OK', deliveries or '0', next, ARGV[5]}
+return {'OK', deliveries, next, ARGV[5]}
 `;
 
 /**
@@ -345,7 +452,9 @@ return {'OK', state or ''}
 
 /**
  * Change/reset one waiting message's TTL (availableAt = now + ttl).
- * Moves the message between ready and delayed as needed.
+ * Moves the message between ready and delayed as needed. A ready message
+ * whose new TTL is still zero keeps its FIFO position; crossing between
+ * ready and delayed necessarily re-places it.
  * KEYS: meta, ready, delayed, msg
  * ARGV: id, availableAt, now
  * Returns {'OK', state} | {'NOT_FOUND'} | {'CONFLICT', state}.
@@ -358,9 +467,22 @@ local state = redis.call('HGET', KEYS[4], 'state')
 if state == 'unacked' then
   return {'CONFLICT', state}
 end
-remove_waiting(KEYS[2], KEYS[3], state, ARGV[1])
-local next = place_waiting(KEYS[2], KEYS[3], ARGV[1], ARGV[2], ARGV[3])
-redis.call('HSET', KEYS[4], 'state', next, 'availableAt', ARGV[2], 'updatedAt', ARGV[3])
+local next
+if tonumber(ARGV[2]) <= tonumber(ARGV[3]) then
+  if state == 'delayed' then
+    redis.call('ZREM', KEYS[3], ARGV[1])
+    redis.call('RPUSH', KEYS[2], ARGV[1])
+  end
+  next = 'ready'
+else
+  if state == 'ready' then
+    redis.call('LREM', KEYS[2], 0, ARGV[1])
+  end
+  redis.call('ZADD', KEYS[3], ARGV[2], ARGV[1])
+  next = 'delayed'
+end
+redis.call('HSET', KEYS[4], 'state', next, 'availableAt', ARGV[2],
+  'updatedAt', ARGV[3], 'waitSince', 0)
 return {'OK', next}
 `;
 
@@ -380,7 +502,8 @@ for _, id in ipairs(res[2]) do
   redis.call('ZREM', KEYS[3], id)
   local m = ARGV[3] .. id
   if redis.call('EXISTS', m) == 1 and redis.call('HGET', m, 'state') == 'unacked' then
-    redis.call('HSET', m, 'state', 'ready', 'consumer', '', 'visibleAt', 0, 'updatedAt', ARGV[2])
+    redis.call('HSET', m, 'state', 'ready', 'consumer', '', 'visibleAt', 0,
+      'updatedAt', ARGV[2], 'waitSince', 0)
     redis.call('RPUSH', KEYS[2], id)
     requeued = requeued + 1
   end
@@ -398,8 +521,8 @@ return {'OK', requeued, next}
 
 /**
  * Boot recovery: requeue every leased message of a queue. Only safe when
- * no consumer can be live (server start) — it drops the whole consumer
- * registry and all pending sets for the queue.
+ * no consumer can be live (single-instance startup) — it drops the whole
+ * consumer registry and all pending sets for the queue.
  * KEYS: registry, meta, ready, unacked, consumers
  * ARGV: queue, now, msgPrefix, pendPrefix, cursor, count
  * Returns {'NOT_FOUND'} | {'OK', requeued, nextCursor}.
@@ -417,7 +540,8 @@ for i = 1, #res[2], 2 do
   local m = ARGV[3] .. id
   if redis.call('EXISTS', m) == 1 and redis.call('HGET', m, 'state') == 'unacked' then
     local owner = redis.call('HGET', m, 'consumer')
-    redis.call('HSET', m, 'state', 'ready', 'consumer', '', 'visibleAt', 0, 'updatedAt', ARGV[2])
+    redis.call('HSET', m, 'state', 'ready', 'consumer', '', 'visibleAt', 0,
+      'updatedAt', ARGV[2], 'waitSince', 0)
     redis.call('RPUSH', KEYS[3], id)
     requeued = requeued + 1
     if owner and owner ~= '' then
@@ -438,24 +562,28 @@ return {'OK', requeued, next}
 
 /**
  * Background sweep for one queue: promote due delayed messages and
- * reclaim expired unacked leases (retry/redelivery).
- * KEYS: meta, ready, delayed, unacked
- * ARGV: now, maxScan, pendPrefix, msgPrefix
- * Returns {'OK', promoted, reclaimed}.
+ * reclaim expired unacked leases (retry/redelivery), dead-lettering
+ * messages that exhausted their retry budget.
+ * KEYS: meta, ready, delayed, unacked, dlqRegistry, dlqMeta, dlqReady
+ * ARGV: now, maxScan, pendPrefix, msgPrefix, maxAttempts,
+ *       dlqQueue('' = disabled), dlqMsgPrefix, queue
+ * Returns {'OK', promoted, reclaimed, deadLettered}.
  */
-export const SWEEP_SCRIPT = `${QUEUE_SCAN_HELPERS}
+export const SWEEP_SCRIPT = `${META_HELPERS}${DEAD_LETTER_HELPER}${QUEUE_SCAN_HELPERS}
 local now = tonumber(ARGV[1])
 local scan = tonumber(ARGV[2])
 local promoted = promote_due(KEYS[2], KEYS[3], ARGV[4], now, scan)
-local reclaimed = reclaim_expired(KEYS[1], KEYS[2], KEYS[4], ARGV[4], ARGV[3], now, scan)
-return {'OK', promoted, reclaimed}
+local reclaimed, dead = reclaim_expired(KEYS[1], KEYS[2], KEYS[4], ARGV[4], ARGV[3], now, scan,
+  tonumber(ARGV[5]) or 0, KEYS[5], KEYS[6], KEYS[7], ARGV[6], ARGV[7], ARGV[8])
+return {'OK', promoted, reclaimed, dead}
 `;
 
 /**
- * Stats for one queue.
+ * Stats for one queue. Consumer details are paged in TypeScript so a
+ * huge consumer registry never becomes one giant HGETALL reply.
  * KEYS: registry, meta, ready, delayed, unacked, consumers
  * ARGV: queue
- * Returns {'NOT_FOUND'} | {'OK', ready, delayed, unacked, consumersFlat, metaFlat}.
+ * Returns {'NOT_FOUND'} | {'OK', ready, delayed, unacked, consumerCount, metaFlat}.
  */
 export const STATS_SCRIPT = `
 if redis.call('SISMEMBER', KEYS[1], ARGV[1]) == 0 then
@@ -465,6 +593,6 @@ return {'OK',
   redis.call('LLEN', KEYS[3]),
   redis.call('ZCARD', KEYS[4]),
   redis.call('ZCARD', KEYS[5]),
-  redis.call('HGETALL', KEYS[6]),
+  redis.call('HLEN', KEYS[6]),
   redis.call('HGETALL', KEYS[2])}
 `;

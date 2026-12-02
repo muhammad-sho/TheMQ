@@ -8,6 +8,10 @@ export interface BrokerConfig {
   defaultPrefetch: number;
   maxConsumeCount: number;
   maxMessageBytes: number;
+  maxQueueLength: number;
+  maxDeliveryAttempts: number;
+  deadLetterQueue?: string | undefined;
+  defaultWaitForQueuesTimeoutMs: number;
 }
 
 /** Build the broker from application config in one place. */
@@ -18,5 +22,9 @@ export function createBroker(redis: Redis, config: BrokerConfig): BrokerService 
     defaultPrefetch: config.defaultPrefetch,
     maxConsumeCount: config.maxConsumeCount,
     maxMessageBytes: config.maxMessageBytes,
+    maxQueueLength: config.maxQueueLength,
+    maxDeliveryAttempts: config.maxDeliveryAttempts,
+    ...(config.deadLetterQueue !== undefined ? { deadLetterQueue: config.deadLetterQueue } : {}),
+    defaultWaitForQueuesTimeoutMs: config.defaultWaitForQueuesTimeoutMs,
   });
 }
