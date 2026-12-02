@@ -12,7 +12,6 @@ import type {
 } from "n8n-workflow";
 import { NodeConnectionTypes, NodeOperationError } from "n8n-workflow";
 import {
-  apiCodeOf,
   describeApiError,
   errorMessage,
   isAlreadySettled,
@@ -25,7 +24,7 @@ import {
   type DeliveredMessage,
 } from "../shared/frames.js";
 import { normalizeBaseUrl } from "../shared/http.js";
-import { parseQueueNames, waitForQueues, type WaitOutcome } from "../shared/wait.js";
+import { parseQueueNames } from "../shared/queues.js";
 
 type AcknowledgeMode =
   "immediately" | "executionFinishes" | "executionFinishesSuccessfully" | "laterMessageNode";
@@ -181,7 +180,7 @@ export class TheMqTrigger implements INodeType {
             default: "",
             placeholder: "queue-a, queue-b",
             description:
-              "Before processing a message, wait until these queues no longer contain a message with the same ID. Missing or acknowledged messages release the wait. Comma-separated; leave empty to disable.",
+              "TheMQ withholds a message until these queues no longer contain a message with the same ID. The broker checks atomically at delivery time (no polling) and keeps the message unleased while it waits. Comma-separated; leave empty to disable. Requires TheMQ 3.4.0+.",
           },
         ],
       },
@@ -228,7 +227,9 @@ export class TheMqTrigger implements INodeType {
     // manual-ack semantics).
     const prefetch = acknowledgeMode === "immediately" ? IMMEDIATE_PREFETCH : maxConcurrent;
 
-    // Dependency gate: wait for the same message id in other queues.
+    // Dependency gate: the broker withholds a message until these queues
+    // no longer contain the same id. The check runs inside the atomic
+    // consume script, so the message is never leased while it waits.
     const waitForQueueNames = parseQueueNames(options.waitForQueues);
     if (waitForQueueNames.includes(queue)) {
       throw new NodeOperationError(
@@ -426,52 +427,10 @@ export class TheMqTrigger implements INodeType {
       },
     });
 
-    /** True while the queue still holds a message with this id (waiting or leased). */
-    const isMessagePresent = async (targetQueue: string, messageId: string): Promise<boolean> => {
-      try {
-        await this.helpers.requestWithAuthentication.call(this, "theMqApi", {
-          method: "GET",
-          baseURL: baseUrl,
-          url: `/queues/${encodeURIComponent(targetQueue)}/messages/${encodeURIComponent(messageId)}`,
-          json: true,
-        });
-        return true;
-      } catch (error) {
-        // A missing message (or missing queue) means the dependency is gone.
-        if (apiCodeOf(error) === "NOT_FOUND") return false;
-        throw error;
-      }
-    };
-
     const handleMessage = async (message: DeliveredMessage): Promise<void> => {
       if (closeRequested) return;
       inflight.add(message.id);
       try {
-        if (waitForQueueNames.length > 0) {
-          let outcome: WaitOutcome;
-          try {
-            outcome = await waitForQueues({
-              messageId: message.id,
-              queues: waitForQueueNames,
-              isPresent: isMessagePresent,
-              isCancelled: () => closeRequested,
-            });
-          } catch (error) {
-            // Cannot confirm the dependency: release the message instead of
-            // holding the lease forever.
-            log(
-              "error",
-              `message "${message.id}": cannot check wait queue(s) ${waitForQueueNames.join(", ")}: ${errorMessage(error)}`,
-            );
-            await settle("requeue", message.id).catch((settleError: unknown) => {
-              log("error", `message "${message.id}": ${errorMessage(settleError)}`);
-            });
-            return;
-          }
-
-          if (outcome === "cancelled") return;
-        }
-
         const item = toItem(message);
         if (acknowledgeMode === "immediately") {
           this.emit([[item]]);
@@ -589,9 +548,16 @@ export class TheMqTrigger implements INodeType {
         JSON.stringify({
           action: "hello",
           prefetch: helloPrefetch,
+          ...(waitForQueueNames.length > 0 ? { waitForQueues: waitForQueueNames } : {}),
         }),
       );
-      const ready = await waitReady(candidate);
+      const ready = await waitReady(candidate).catch((error: unknown) => {
+        const message = errorMessage(error);
+        if (waitForQueueNames.length > 0 && message.includes("PROTOCOL_ERROR")) {
+          throw new Error(`${message} Wait for Queues requires TheMQ 3.4.0 or newer.`);
+        }
+        throw error;
+      });
       activeConsumerId = ready.consumerId;
       if (attachMessageHandler) {
         candidate.on("message", onSocketFrame);

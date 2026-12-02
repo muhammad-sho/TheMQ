@@ -183,8 +183,13 @@ return {'OK', state, upserted, createdAt}
  * KEYS: registry, meta, ready, delayed, unacked, consumers, pending
  * ARGV: queue, consumer, count, prefetch(-1 = keep), visibilityMs
  *       (-1 = no deadline), now, maxScan, msgPrefix, pendPrefix,
- *       defaultPrefetch
+ *       defaultPrefetch, depCount, depMsgPrefix...
  * Returns {'NOT_FOUND'} | {'OK', delivered, outstanding, id, data, deliveries, ...}.
+ *
+ * A candidate whose id still exists in any dependency queue is put back
+ * at the head of the ready list and delivery stops, preserving FIFO. The
+ * message is never leased while it waits, so it does not consume prefetch
+ * capacity and cannot expire.
  */
 export const CONSUME_SCRIPT = `${QUEUE_SCAN_HELPERS}
 if redis.call('SISMEMBER', KEYS[1], ARGV[1]) == 0 then
@@ -194,6 +199,7 @@ local now = tonumber(ARGV[6])
 local scan = tonumber(ARGV[7])
 local vis = tonumber(ARGV[5])
 local noExpiry = vis < 0
+local depCount = tonumber(ARGV[11]) or 0
 -- Deadline-free leases score +inf so the reclaim scans below
 -- (ZRANGEBYSCORE 0 now) can never match them.
 local deadline = noExpiry and 'inf' or (now + vis)
@@ -228,6 +234,19 @@ for i = 1, allowed do
   end
   local m = ARGV[8] .. id
   if redis.call('EXISTS', m) == 1 and redis.call('HGET', m, 'state') == 'ready' then
+    local blocked = false
+    for d = 1, depCount do
+      if redis.call('EXISTS', ARGV[11 + d] .. id) == 1 then
+        blocked = true
+        break
+      end
+    end
+    if blocked then
+      -- Keep the oldest message first and stop: a dependency may only
+      -- clear asynchronously, and skipping would break FIFO delivery.
+      redis.call('LPUSH', KEYS[3], id)
+      break
+    end
     local deliveries = redis.call('HINCRBY', m, 'deliveries', 1)
     redis.call('HSET', m, 'state', 'unacked', 'consumer', ARGV[2],
       'visibleAt', visibleAt, 'updatedAt', now)

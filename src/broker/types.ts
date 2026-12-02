@@ -107,3 +107,5 @@ export const LEASE_TIMEOUT_MAX_MS = 43_200_000;
 export const PREFETCH_MAX = 1000;
 export const CONSUME_COUNT_MAX = 1000;
 export const TTL_MAX_MS = 2_592_000_000;
+/** Max dependency queues a consumer may wait on per delivery. */
+export const WAIT_FOR_QUEUES_MAX = 20;

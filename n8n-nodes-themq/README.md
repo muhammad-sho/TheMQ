@@ -13,7 +13,8 @@ a lightweight, Redis-backed message broker built around queues and consumers.
 ## Requirements
 
 - n8n with community nodes available.
-- TheMQ **3.0.0 or newer**, reachable from n8n.
+- TheMQ **3.0.0 or newer**, reachable from n8n. The **Wait for Queues**
+  option requires TheMQ **3.4.0 or newer**.
 - A TheMQ API token.
 
 ## Install
@@ -119,18 +120,26 @@ the limit when your workflow can safely run in parallel.
 Use this when several queues can hold the same message ID but only one queue
 should process it at a time.
 
-Set **Wait for Queues** to one or more comma-separated queue names. After a
-message arrives, the trigger checks those queues for the same ID:
+Set **Wait for Queues** to one or more comma-separated queue names. The
+TheMQ broker checks those queues for the same ID before it hands the message
+to the trigger:
 
-- If the ID is **missing** or **acknowledged** there, processing starts
+- If the ID is **missing** or **acknowledged** there, the message is delivered
   immediately.
-- If the ID is **waiting**, **delayed**, or **leased** there, the trigger holds
-  the message and polls until that queue releases it.
-- When every listed queue releases the ID, the normal acknowledge mode applies.
+- If the ID is **waiting**, **delayed**, or **leased** there, the broker keeps
+  the message in the ready list and delivers it once every listed queue
+  releases it. The check runs inside the broker's atomic consume step, so
+  there is no client polling and no busy waiting.
+- While it waits, the message is **not leased**, so it does not occupy a
+  **Max Concurrent Executions** slot and cannot expire.
 
-A message the trigger is waiting on stays leased, so it occupies a **Max
-Concurrent Executions** slot. Do not list the trigger's own queue, and do not
-make two triggers wait on each other — that deadlocks both.
+Because delivery stays FIFO, a gated message at the head of the queue also
+holds back newer messages in that same queue until it can be delivered. Do not
+list the trigger's own queue, and do not make two triggers wait on each other
+— that deadlocks both.
+
+This option requires a TheMQ server with dependency-gate support
+(**3.4.0+**).
 
 ```text
 Queue "primary"    message order-42  → waits for "fallback"

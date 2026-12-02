@@ -16,6 +16,11 @@ export interface SubscriberOptions {
   consumerId?: string | undefined;
   /** Max messages leased to this consumer at once (server-enforced). */
   prefetch: number;
+  /**
+   * Queues whose copy of a message id must be gone before that message is
+   * delivered. Enforced inside the atomic consume script.
+   */
+  waitForQueues?: string[] | undefined;
   /** Called once per delivered message; throwing marks the subscriber broken. */
   send: (message: OutgoingMessage) => void;
 }
@@ -33,6 +38,7 @@ export interface SubscriberHandle {
 
 interface Subscriber extends SubscriberHandle {
   prefetch: number;
+  waitForQueues: string[];
   send: (message: OutgoingMessage) => void;
 }
 
@@ -45,7 +51,10 @@ let nextToken = 1;
  */
 export class SubscriptionManager {
   private readonly subscribers = new Map<string, Map<string, Subscriber>>();
+  /** Dependency queue -> subscribers gated on it (for targeted wake-ups). */
+  private readonly dependents = new Map<string, Set<Subscriber>>();
   private unsubscribeChange: (() => void) | undefined;
+  private unsubscribeDelete: (() => void) | undefined;
 
   constructor(
     private readonly broker: BrokerService,
@@ -59,12 +68,21 @@ export class SubscriptionManager {
       void this.fillQueue(queue).catch((err: unknown) => {
         this.logger?.warn({ err, queue, event: "fill-failed" }, "Subscription fill failed");
       });
+      // A message in this queue may have been the gate for consumers
+      // listening on other queues; try them too.
+      void this.fillDependents(queue);
+    });
+    this.unsubscribeDelete = this.broker.onDeleteQueue((queue) => {
+      // A deleted queue can no longer hold a dependency message.
+      void this.fillDependents(queue);
     });
   }
 
   detach(): void {
     this.unsubscribeChange?.();
     this.unsubscribeChange = undefined;
+    this.unsubscribeDelete?.();
+    this.unsubscribeDelete = undefined;
   }
 
   /**
@@ -82,6 +100,7 @@ export class SubscriptionManager {
       consumerId,
       token: nextToken++,
       prefetch: options.prefetch,
+      waitForQueues: options.waitForQueues ?? [],
       send: options.send,
     };
     let byConsumer = this.subscribers.get(options.queue);
@@ -89,8 +108,20 @@ export class SubscriptionManager {
       byConsumer = new Map();
       this.subscribers.set(options.queue, byConsumer);
     }
+    const previous = byConsumer.get(consumerId);
+    if (previous !== undefined) this.unindexDependencies(previous);
     byConsumer.set(consumerId, subscriber);
-    await this.fillSubscriber(subscriber);
+    // Index before the first fill: a dependency that clears while the
+    // initial consume is in flight must still wake this subscriber.
+    this.indexDependencies(subscriber);
+    try {
+      await this.fillSubscriber(subscriber);
+    } catch (err) {
+      this.unindexDependencies(subscriber);
+      byConsumer.delete(consumerId);
+      if (byConsumer.size === 0) this.subscribers.delete(options.queue);
+      throw err;
+    }
     return { queue: options.queue, consumerId, token: subscriber.token };
   }
 
@@ -102,6 +133,7 @@ export class SubscriptionManager {
     // consumerId but holds an old token, so it can never drop the live one.
     if (byConsumer === undefined || current === undefined) return;
     if (current.token !== handle.token) return;
+    this.unindexDependencies(current);
     byConsumer.delete(handle.consumerId);
     if (byConsumer.size === 0) this.subscribers.delete(handle.queue);
   }
@@ -127,6 +159,7 @@ export class SubscriptionManager {
       }
     }
     this.subscribers.clear();
+    this.dependents.clear();
     for (const handle of handles) {
       try {
         await this.broker.cancelConsumer(handle.queue, handle.consumerId);
@@ -151,6 +184,48 @@ export class SubscriptionManager {
     }
   }
 
+  private async fillDependents(queue: string): Promise<void> {
+    const waiting = this.dependents.get(queue);
+    if (waiting === undefined) return;
+    // Snapshot: a fill may remove or re-register subscribers.
+    for (const subscriber of [...waiting]) {
+      try {
+        await this.fillSubscriber(subscriber);
+      } catch (err) {
+        this.logger?.warn(
+          {
+            err,
+            queue: subscriber.queue,
+            consumer: subscriber.consumerId,
+            dependency: queue,
+            event: "fill-failed",
+          },
+          "Dependency fill failed",
+        );
+      }
+    }
+  }
+
+  private indexDependencies(subscriber: Subscriber): void {
+    for (const queue of subscriber.waitForQueues) {
+      let waiting = this.dependents.get(queue);
+      if (waiting === undefined) {
+        waiting = new Set();
+        this.dependents.set(queue, waiting);
+      }
+      waiting.add(subscriber);
+    }
+  }
+
+  private unindexDependencies(subscriber: Subscriber): void {
+    for (const queue of subscriber.waitForQueues) {
+      const waiting = this.dependents.get(queue);
+      if (waiting === undefined) continue;
+      waiting.delete(subscriber);
+      if (waiting.size === 0) this.dependents.delete(queue);
+    }
+  }
+
   private async fillSubscriber(subscriber: Subscriber): Promise<void> {
     // One atomic consume per pass, capped by prefetch. Loop while a full
     // batch arrives: the HTTP count cap may sit below the prefetch.
@@ -165,6 +240,9 @@ export class SubscriptionManager {
           count: subscriber.prefetch,
           prefetch: subscriber.prefetch,
           noExpiry: true,
+          ...(subscriber.waitForQueues.length > 0
+            ? { waitForQueues: subscriber.waitForQueues }
+            : {}),
         });
       } catch (err) {
         if (err instanceof ApiError && err.code === "NOT_FOUND") {

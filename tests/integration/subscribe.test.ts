@@ -4,6 +4,7 @@ import type { BuiltSystem } from "../../src/app/build-app.js";
 import { buildSystem } from "../../src/app/build-app.js";
 import { frameToString } from "../../src/api/frames.js";
 import {
+  SUBSCRIBE_CLOSE_PROTOCOL_ERROR,
   SUBSCRIBE_CLOSE_QUEUE_DELETED,
   SUBSCRIBE_CLOSE_UNKNOWN_QUEUE,
 } from "../../src/api/routes/subscribe.js";
@@ -404,5 +405,85 @@ describe("persistent consumers (WebSocket subscribe)", () => {
     expect(ready).toMatchObject({ type: "ready", queue: "strict2" });
     expect(ws.readyState).toBe(WebSocket.OPEN);
     ws.close();
+  });
+
+  async function publishWithId(queue: string, id: string): Promise<void> {
+    const res = await fetch(`${base}/queues/${queue}/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id, data: { id } }),
+    });
+    expect(res.status).toBe(201);
+  }
+
+  it("withholds a gated message and pushes it when the other copy is deleted", async () => {
+    await declareQueue("primary");
+    await declareQueue("fallback");
+    await publishWithId("fallback", "shared");
+    await publishWithId("primary", "shared");
+
+    const { ws, nextFrame } = openConsumer(base, "primary");
+    await waitOpen(ws);
+    ws.send(
+      JSON.stringify({
+        action: "hello",
+        consumerId: "c-gate",
+        prefetch: 5,
+        waitForQueues: ["fallback"],
+      }),
+    );
+    await expect(nextFrame()).resolves.toMatchObject({ type: "ready", queue: "primary" });
+
+    // No polling client: the broker must not deliver while fallback holds it.
+    await expect(nextFrame(300)).rejects.toThrow("Timed out waiting for server frame");
+
+    const deleted = await fetch(`${base}/queues/fallback/messages/shared`, { method: "DELETE" });
+    expect(deleted.status).toBe(204);
+
+    await expect(nextFrame()).resolves.toMatchObject({
+      type: "message",
+      id: "shared",
+      queue: "primary",
+    });
+    ws.send(JSON.stringify({ action: "ack", id: "shared" }));
+    await expect(nextFrame()).resolves.toMatchObject({ type: "acked", id: "shared" });
+    ws.close();
+  });
+
+  it("releases a gated message when the dependency queue is deleted", async () => {
+    await declareQueue("primary");
+    await declareQueue("fallback");
+    await publishWithId("fallback", "shared");
+    await publishWithId("primary", "shared");
+
+    const { ws, nextFrame } = openConsumer(base, "primary");
+    await waitOpen(ws);
+    ws.send(
+      JSON.stringify({
+        action: "hello",
+        prefetch: 5,
+        waitForQueues: ["fallback"],
+      }),
+    );
+    await nextFrame();
+    await expect(nextFrame(300)).rejects.toThrow("Timed out waiting for server frame");
+
+    const deleted = await fetch(`${base}/queues/fallback`, { method: "DELETE" });
+    expect(deleted.status).toBe(204);
+
+    await expect(nextFrame()).resolves.toMatchObject({ type: "message", id: "shared" });
+    ws.close();
+  });
+
+  it("rejects a self dependency in hello", async () => {
+    await declareQueue("self");
+    const { ws, nextFrame, closed } = openConsumer(base, "self");
+    await waitOpen(ws);
+    ws.send(JSON.stringify({ action: "hello", prefetch: 1, waitForQueues: ["self"] }));
+    await expect(nextFrame()).resolves.toMatchObject({
+      type: "error",
+      code: "PROTOCOL_ERROR",
+    });
+    await expect(closed).resolves.toMatchObject({ code: SUBSCRIBE_CLOSE_PROTOCOL_ERROR });
   });
 });

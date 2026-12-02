@@ -33,6 +33,8 @@ Delivery is at-least-once, so make consumers idempotent.
   duplicate id as state instead of an error.
 - **Delayed messages** — per-message TTL before first availability.
 - **Competing consumers** with server-side prefetch caps.
+- **Cross-queue dependency gates** — hold a message until the same id is gone
+  from one or more other queues, checked atomically at delivery time.
 - **n8n nodes** — trigger + actions with reconnect and execution-aware ack
   modes.
 - **One container + Redis** — small Docker image, JSON logs, health probes.

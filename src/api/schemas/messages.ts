@@ -5,8 +5,9 @@ import {
   LEASE_TIMEOUT_MIN_MS,
   PREFETCH_MAX,
   TTL_MAX_MS,
+  WAIT_FOR_QUEUES_MAX,
 } from "../../broker/types.js";
-import { consumerIdSchema, messageIdSchema } from "./common.js";
+import { consumerIdSchema, messageIdSchema, queueNameSchema } from "./common.js";
 
 /** Publish body: a message is an explicit id plus arbitrary JSON data. */
 export const publishMessageSchema = z
@@ -46,6 +47,8 @@ export const consumeSchema = z
       .optional(),
     /** Max messages leased to this consumer at once. */
     prefetch: z.number().int().min(1).max(PREFETCH_MAX).optional(),
+    /** Hold a message until these queues no longer contain its id. */
+    waitForQueues: z.array(queueNameSchema).max(WAIT_FOR_QUEUES_MAX).optional(),
   })
   .strict();
 

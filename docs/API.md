@@ -153,6 +153,12 @@ publish first).
 - `prefetch` (default `DEFAULT_PREFETCH`) — caps the consumer's
   outstanding leases; a consumer at its cap receives zero messages until
   it settles some.
+- `waitForQueues` (optional array, max 20) — hold a message while any
+  listed queue still contains its id. The dependency check runs inside
+  the atomic consume script, so a gated message is never leased; it is
+  delivered once every queue releases the id. The consumer's own queue
+  is ignored. FIFO applies: a gated head message also holds back newer
+  messages in the same queue.
 - Competing consumers each get different messages; delivery is FIFO.
 
 Due delayed messages are promoted and expired leases reclaimed inline, so
@@ -181,8 +187,13 @@ queue only when requeued (optionally on new terms), or when the
 connection drops. `visibleAt` is therefore `0` on subscribed messages.
 
 Hello fields: `consumerId` (optional, generated when omitted),
-`prefetch` (1–1000, default `DEFAULT_PREFETCH`). The first frame
-must be `hello` (10 s grace, then the socket closes with code `4400`).
+`prefetch` (1–1000, default `DEFAULT_PREFETCH`), and
+`waitForQueues` (optional array of up to 20 queue names; the broker
+withholds a message while any of those queues still contains its id —
+the same dependency gate as HTTP consume, but pushed, with no polling
+and no lease held while waiting). Listing the consumer's own queue is a
+protocol error. The first frame must be `hello` (10 s grace, then the
+socket closes with code `4400`).
 
 Client actions:
 

@@ -496,3 +496,141 @@ describe("broker delete + TTL", () => {
     expect(consumed.messages[0]?.data).toEqual({ message: "hello" });
   });
 });
+
+describe("broker dependency gate", () => {
+  let system: TestBroker;
+  let prefix: string;
+
+  beforeEach(async () => {
+    prefix = uniquePrefix("gate");
+    system = await buildTestBroker(prefix);
+  });
+
+  afterEach(async () => {
+    await closeTestBroker(system);
+  });
+
+  it("withholds a message while another queue has the same id ready", async () => {
+    await system.broker.publish("primary", { n: 1 }, { id: "shared" });
+    await system.broker.publish("fallback", { n: 1 }, { id: "shared" });
+
+    const held = await system.broker.consume("primary", {
+      consumerId: "c1",
+      waitForQueues: ["fallback"],
+    });
+    expect(held.messages).toEqual([]);
+
+    const [leased] = (await system.broker.consume("fallback", { consumerId: "c2" })).messages;
+    expect(leased?.id).toBe("shared");
+    await system.broker.ack("fallback", "shared");
+
+    const delivered = await system.broker.consume("primary", {
+      consumerId: "c1",
+      waitForQueues: ["fallback"],
+    });
+    expect(delivered.messages.map((m) => m.id)).toEqual(["shared"]);
+  });
+
+  it("releases only after every listed queue no longer has the id", async () => {
+    await system.broker.publish("primary", { n: 1 }, { id: "shared" });
+    await system.broker.publish("one", { n: 1 }, { id: "shared" });
+    await system.broker.publish("two", { n: 1 }, { id: "shared" });
+
+    await system.broker.consume("one", { consumerId: "c1" });
+    await system.broker.consume("two", { consumerId: "c2" });
+
+    const held = await system.broker.consume("primary", {
+      consumerId: "c3",
+      waitForQueues: ["one", "two"],
+    });
+    expect(held.messages).toEqual([]);
+
+    await system.broker.ack("one", "shared");
+    expect(
+      (
+        await system.broker.consume("primary", {
+          consumerId: "c3",
+          waitForQueues: ["one", "two"],
+        })
+      ).messages,
+    ).toEqual([]);
+
+    await system.broker.ack("two", "shared");
+    expect(
+      (
+        await system.broker.consume("primary", {
+          consumerId: "c3",
+          waitForQueues: ["one", "two"],
+        })
+      ).messages.map((m) => m.id),
+    ).toEqual(["shared"]);
+  });
+
+  it("ignores copies with a different id and queues that do not exist", async () => {
+    await system.broker.publish("primary", { n: 1 }, { id: "shared" });
+    await system.broker.publish("fallback", { n: 2 }, { id: "other" });
+
+    const delivered = await system.broker.consume("primary", {
+      consumerId: "c1",
+      waitForQueues: ["fallback", "never-declared"],
+    });
+    expect(delivered.messages.map((m) => m.id)).toEqual(["shared"]);
+  });
+
+  it("holds a delayed copy until it is deleted", async () => {
+    await system.broker.publish("primary", { n: 1 }, { id: "shared" });
+    await system.broker.publish("fallback", { n: 1 }, { id: "shared", ttlMs: 60_000 });
+
+    expect(
+      (
+        await system.broker.consume("primary", {
+          consumerId: "c1",
+          waitForQueues: ["fallback"],
+        })
+      ).messages,
+    ).toEqual([]);
+
+    await system.broker.deleteMessage("fallback", "shared");
+    expect(
+      (
+        await system.broker.consume("primary", {
+          consumerId: "c1",
+          waitForQueues: ["fallback"],
+        })
+      ).messages.map((m) => m.id),
+    ).toEqual(["shared"]);
+  });
+
+  it("keeps FIFO: a blocked head holds later messages back", async () => {
+    await system.broker.publish("primary", { n: 1 }, { id: "blocked" });
+    await system.broker.publish("primary", { n: 2 }, { id: "free" });
+    await system.broker.publish("fallback", { n: 1 }, { id: "blocked" });
+
+    const held = await system.broker.consume("primary", {
+      consumerId: "c1",
+      count: 10,
+      waitForQueues: ["fallback"],
+    });
+    expect(held.messages).toEqual([]);
+
+    const [leased] = (await system.broker.consume("fallback", { consumerId: "c2" })).messages;
+    expect(leased?.id).toBe("blocked");
+    await system.broker.ack("fallback", "blocked");
+
+    const delivered = await system.broker.consume("primary", {
+      consumerId: "c1",
+      count: 10,
+      waitForQueues: ["fallback"],
+    });
+    expect(delivered.messages.map((m) => m.id)).toEqual(["blocked", "free"]);
+  });
+
+  it("never blocks on the consumer's own queue", async () => {
+    await system.broker.publish("primary", { n: 1 }, { id: "shared" });
+    const delivered = await system.broker.consume("primary", {
+      consumerId: "c1",
+      waitForQueues: ["primary"],
+    });
+    expect(delivered.messages.map((m) => m.id)).toEqual(["shared"]);
+  });
+});

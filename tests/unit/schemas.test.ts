@@ -5,6 +5,7 @@ import {
   requeueBodySchema,
   setTtlSchema,
 } from "../../src/api/schemas/messages.js";
+import { helloSchema } from "../../src/api/schemas/subscribe.js";
 
 describe("broker schemas", () => {
   it("accepts a minimal publish body with a mandatory id", () => {
@@ -45,10 +46,25 @@ describe("broker schemas", () => {
       count: 10,
       visibilityTimeoutMs: 5000,
       prefetch: 20,
+      waitForQueues: ["fallback", "audit"],
     });
     expect(parsed.success).toBe(true);
     expect(consumeSchema.safeParse({ count: 0 }).success).toBe(false);
     expect(consumeSchema.safeParse({ prefetch: 0 }).success).toBe(false);
+  });
+
+  it("validates waitForQueues as a bounded list of queue names", () => {
+    expect(helloSchema.safeParse({ action: "hello", waitForQueues: ["fallback"] }).success).toBe(
+      true,
+    );
+    expect(consumeSchema.safeParse({ waitForQueues: [] }).success).toBe(true);
+    expect(consumeSchema.safeParse({ waitForQueues: [""] }).success).toBe(false);
+    expect(consumeSchema.safeParse({ waitForQueues: "fallback" }).success).toBe(false);
+    expect(
+      consumeSchema.safeParse({
+        waitForQueues: Array.from({ length: 21 }, (_, index) => `q${String(index)}`),
+      }).success,
+    ).toBe(false);
   });
 
   it("accepts TTL changes including zero (immediately available)", () => {

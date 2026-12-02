@@ -34,6 +34,7 @@ export function registerMessageRoutes(app: AppInstance, services: ApiServices): 
         ? { visibilityTimeoutMs: input.visibilityTimeoutMs }
         : {}),
       ...(input.prefetch !== undefined ? { prefetch: input.prefetch } : {}),
+      ...(input.waitForQueues !== undefined ? { waitForQueues: input.waitForQueues } : {}),
     });
   });
 

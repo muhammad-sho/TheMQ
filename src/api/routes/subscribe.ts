@@ -228,12 +228,27 @@ export function registerSubscribeRoutes(app: AppInstance, services: ApiServices)
     async function subscribeOrFail(input: {
       consumerId?: string;
       prefetch?: number;
+      waitForQueues?: string[];
     }): Promise<SubscriberHandle | undefined> {
       try {
+        if (input.waitForQueues?.includes(queue)) {
+          sendFrame(
+            socket,
+            errorFrame(
+              "PROTOCOL_ERROR",
+              `waitForQueues cannot include the consumer's own queue '${queue}'.`,
+            ),
+          );
+          socket.close(SUBSCRIBE_CLOSE_PROTOCOL_ERROR, "Invalid hello");
+          return undefined;
+        }
         return await subscriptions.add({
           queue,
           ...(input.consumerId !== undefined ? { consumerId: input.consumerId } : {}),
           prefetch: input.prefetch ?? config.defaultPrefetch,
+          ...(input.waitForQueues !== undefined && input.waitForQueues.length > 0
+            ? { waitForQueues: input.waitForQueues }
+            : {}),
           send: (message: OutgoingMessage) => {
             sendFrame(socket, { type: "message", ...message });
           },
@@ -256,7 +271,7 @@ export function registerSubscribeRoutes(app: AppInstance, services: ApiServices)
 
     function parseHello(
       record: Record<string, unknown>,
-    ): { consumerId?: string; prefetch?: number } | undefined {
+    ): { consumerId?: string; prefetch?: number; waitForQueues?: string[] } | undefined {
       const result = helloSchema.safeParse(record);
       if (!result.success) {
         sendFrame(
@@ -268,6 +283,9 @@ export function registerSubscribeRoutes(app: AppInstance, services: ApiServices)
       return {
         ...(result.data.consumerId !== undefined ? { consumerId: result.data.consumerId } : {}),
         ...(result.data.prefetch !== undefined ? { prefetch: result.data.prefetch } : {}),
+        ...(result.data.waitForQueues !== undefined
+          ? { waitForQueues: [...new Set(result.data.waitForQueues)] }
+          : {}),
       };
     }
 

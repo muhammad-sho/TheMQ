@@ -25,7 +25,12 @@ import type {
   QueueStats,
   QueueSummary,
 } from "./types.js";
-import { LEASE_TIMEOUT_MAX_MS, LEASE_TIMEOUT_MIN_MS, PREFETCH_MAX } from "./types.js";
+import {
+  LEASE_TIMEOUT_MAX_MS,
+  LEASE_TIMEOUT_MIN_MS,
+  PREFETCH_MAX,
+  WAIT_FOR_QUEUES_MAX,
+} from "./types.js";
 
 export interface BrokerOptions {
   prefix: string;
@@ -84,6 +89,13 @@ export interface ConsumeOptions {
    * returns to the queue.
    */
   noExpiry?: boolean | undefined;
+  /**
+   * Hold messages whose id still exists in any of these queues. A
+   * missing or acknowledged copy releases the message; a queued,
+   * delayed, or leased one keeps it in the ready list (never leased).
+   * Checked atomically at delivery time, so no client polling is needed.
+   */
+  waitForQueues?: string[] | undefined;
 }
 
 export interface RequeueOptions {
@@ -594,6 +606,14 @@ export class BrokerService {
       // Never let an invalid prefetch wedge the stored per-consumer cap
       // at zero (-1 keeps the stored value).
       opts.prefetch === undefined || opts.prefetch < 1 ? -1 : Math.min(opts.prefetch, PREFETCH_MAX);
+    // A consumer can never depend on its own queue (that would block
+    // every delivery forever). Duplicates are harmless but pointless.
+    const waitForQueues = [
+      ...new Set((opts.waitForQueues ?? []).filter((name) => name !== queue)),
+    ].slice(0, WAIT_FOR_QUEUES_MAX);
+    const dependencyPrefixes = waitForQueues.map(
+      (name) => queueKeys(this.options.prefix, name).messagePrefix,
+    );
     const now = Date.now();
     let reply: unknown;
     try {
@@ -615,6 +635,8 @@ export class BrokerService {
         keys.messagePrefix,
         keys.pendingPrefix,
         this.options.defaultPrefetch,
+        dependencyPrefixes.length,
+        ...dependencyPrefixes,
       ]);
     } catch (err) {
       throw classifyBackendError(err, "consume messages");
@@ -657,7 +679,11 @@ export class BrokerService {
     } catch (err) {
       throw classifyBackendError(err, "acknowledge message");
     }
-    return { deliveries: this.settledLease(reply, "ack", queue, id, "ack") };
+    const deliveries = this.settledLease(reply, "ack", queue, id, "ack");
+    // The message left the queue: wake waiting consumers and any
+    // consumers gated on this queue for the same id.
+    this.notifyChanged(queue);
+    return { deliveries };
   }
 
   async requeue(queue: string, id: string, opts: RequeueOptions = {}): Promise<RequeuedMessage> {
@@ -732,6 +758,8 @@ export class BrokerService {
     const parts = waitingReply(reply, "deleteMessage", queue, id);
     const state = asString(parts[1], "deleteMessage");
     if (!isMessageState(state)) throw ApiError.internal("Unexpected reply from deleteMessage.");
+    // A deleted copy releases consumers gated on this queue.
+    this.notifyChanged(queue);
     return { state };
   }
 
