@@ -12,6 +12,7 @@ import type {
 } from "n8n-workflow";
 import { NodeConnectionTypes, NodeOperationError } from "n8n-workflow";
 import {
+  apiCodeOf,
   describeApiError,
   errorMessage,
   isAlreadySettled,
@@ -24,6 +25,7 @@ import {
   type DeliveredMessage,
 } from "../shared/frames.js";
 import { normalizeBaseUrl } from "../shared/http.js";
+import { parseQueueNames, waitForQueues, type WaitOutcome } from "../shared/wait.js";
 
 type AcknowledgeMode =
   "immediately" | "executionFinishes" | "executionFinishesSuccessfully" | "laterMessageNode";
@@ -31,6 +33,7 @@ type AcknowledgeMode =
 interface TriggerOptions {
   acknowledge?: AcknowledgeMode;
   maxConcurrentExecutions?: number;
+  waitForQueues?: string;
 }
 
 interface TheMqCredentials {
@@ -171,6 +174,15 @@ export class TheMqTrigger implements INodeType {
             description:
               "At most this many messages being processed at the same time (RabbitMQ prefetch). Further messages wait in the queue until one is acknowledged.",
           },
+          {
+            displayName: "Wait for Queues",
+            name: "waitForQueues",
+            type: "string",
+            default: "",
+            placeholder: "queue-a, queue-b",
+            description:
+              "Before processing a message, wait until these queues no longer contain a message with the same ID. Missing or acknowledged messages release the wait. Comma-separated; leave empty to disable.",
+          },
         ],
       },
       {
@@ -215,6 +227,15 @@ export class TheMqTrigger implements INodeType {
     // it is acked, requeued, or this connection drops (RabbitMQ
     // manual-ack semantics).
     const prefetch = acknowledgeMode === "immediately" ? IMMEDIATE_PREFETCH : maxConcurrent;
+
+    // Dependency gate: wait for the same message id in other queues.
+    const waitForQueueNames = parseQueueNames(options.waitForQueues);
+    if (waitForQueueNames.includes(queue)) {
+      throw new NodeOperationError(
+        this.getNode(),
+        `Wait for Queues cannot include "${queue}", the queue this trigger listens to.`,
+      );
+    }
 
     const credentials = (await this.getCredentials("theMqApi")) as unknown as TheMqCredentials;
     const baseUrl = normalizeBaseUrl(credentials.baseUrl ?? "");
@@ -405,10 +426,52 @@ export class TheMqTrigger implements INodeType {
       },
     });
 
+    /** True while the queue still holds a message with this id (waiting or leased). */
+    const isMessagePresent = async (targetQueue: string, messageId: string): Promise<boolean> => {
+      try {
+        await this.helpers.requestWithAuthentication.call(this, "theMqApi", {
+          method: "GET",
+          baseURL: baseUrl,
+          url: `/queues/${encodeURIComponent(targetQueue)}/messages/${encodeURIComponent(messageId)}`,
+          json: true,
+        });
+        return true;
+      } catch (error) {
+        // A missing message (or missing queue) means the dependency is gone.
+        if (apiCodeOf(error) === "NOT_FOUND") return false;
+        throw error;
+      }
+    };
+
     const handleMessage = async (message: DeliveredMessage): Promise<void> => {
       if (closeRequested) return;
       inflight.add(message.id);
       try {
+        if (waitForQueueNames.length > 0) {
+          let outcome: WaitOutcome;
+          try {
+            outcome = await waitForQueues({
+              messageId: message.id,
+              queues: waitForQueueNames,
+              isPresent: isMessagePresent,
+              isCancelled: () => closeRequested,
+            });
+          } catch (error) {
+            // Cannot confirm the dependency: release the message instead of
+            // holding the lease forever.
+            log(
+              "error",
+              `message "${message.id}": cannot check wait queue(s) ${waitForQueueNames.join(", ")}: ${errorMessage(error)}`,
+            );
+            await settle("requeue", message.id).catch((settleError: unknown) => {
+              log("error", `message "${message.id}": ${errorMessage(settleError)}`);
+            });
+            return;
+          }
+
+          if (outcome === "cancelled") return;
+        }
+
         const item = toItem(message);
         if (acknowledgeMode === "immediately") {
           this.emit([[item]]);

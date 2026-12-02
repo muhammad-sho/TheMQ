@@ -79,6 +79,7 @@ requeued for redelivery.
 | **Queue**                     | The queue to listen to. Declared automatically if it does not exist. |
 | **Acknowledge**               | When messages are acknowledged (see the modes below).                |
 | **Max Concurrent Executions** | How many messages this trigger holds at once (default `1`).          |
+| **Wait for Queues**           | Queues that must release the same message ID first (optional).       |
 
 ### Acknowledge modes
 
@@ -112,6 +113,30 @@ At most this many messages being processed at the same time (default `1`).
 The broker leases no more than this many unacknowledged messages to the
 trigger, so further messages wait in the queue until one is acknowledged. Raise
 the limit when your workflow can safely run in parallel.
+
+### Wait for Queues
+
+Use this when several queues can hold the same message ID but only one queue
+should process it at a time.
+
+Set **Wait for Queues** to one or more comma-separated queue names. After a
+message arrives, the trigger checks those queues for the same ID:
+
+- If the ID is **missing** or **acknowledged** there, processing starts
+  immediately.
+- If the ID is **waiting**, **delayed**, or **leased** there, the trigger holds
+  the message and polls until that queue releases it.
+- When every listed queue releases the ID, the normal acknowledge mode applies.
+
+A message the trigger is waiting on stays leased, so it occupies a **Max
+Concurrent Executions** slot. Do not list the trigger's own queue, and do not
+make two triggers wait on each other — that deadlocks both.
+
+```text
+Queue "primary"    message order-42  → waits for "fallback"
+Queue "fallback"   message order-42  → processes it, then acknowledges
+Queue "primary"    order-42 is released once "fallback" has no order-42
+```
 
 ### Output item
 
