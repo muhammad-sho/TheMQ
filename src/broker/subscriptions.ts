@@ -2,6 +2,7 @@ import { generateConsumerId } from "./ids.js";
 import { ApiError } from "../api/errors.js";
 import type { BrokerService } from "./broker.js";
 import type { ConsumedMessage } from "./types.js";
+import { waitForQueuesEntryQueue, type WaitForQueuesEntry } from "./types.js";
 import type { Logger } from "../infrastructure/logging/logger.js";
 
 /** A message pushed to a persistent consumer, with routing metadata. */
@@ -17,10 +18,10 @@ export interface SubscriberOptions {
   /** Max messages leased to this consumer at once (server-enforced). */
   prefetch: number;
   /**
-   * Queues whose copy of a message id must be gone before that message is
-   * delivered. Enforced inside the atomic consume script.
+   * Dependencies checked inside the atomic consume script. Plain names
+   * hold while `Q` has the same id; `{queue,match?}` matches `Q.data`.
    */
-  waitForQueues?: string[] | undefined;
+  waitForQueues?: WaitForQueuesEntry[] | undefined;
   /** Release a gated message after this many ms (0 = wait forever). */
   waitForQueuesTimeoutMs?: number | undefined;
   /** Called once per delivered message; throwing marks the subscriber broken. */
@@ -40,7 +41,7 @@ export interface SubscriberHandle {
 
 interface Subscriber extends SubscriberHandle {
   prefetch: number;
-  waitForQueues: string[];
+  waitForQueues: WaitForQueuesEntry[];
   waitForQueuesTimeoutMs: number;
   send: (message: OutgoingMessage) => void;
 }
@@ -212,7 +213,8 @@ export class SubscriptionManager {
   }
 
   private indexDependencies(subscriber: Subscriber): void {
-    for (const queue of subscriber.waitForQueues) {
+    for (const entry of subscriber.waitForQueues) {
+      const queue = waitForQueuesEntryQueue(entry);
       let waiting = this.dependents.get(queue);
       if (waiting === undefined) {
         waiting = new Set();
@@ -223,7 +225,8 @@ export class SubscriptionManager {
   }
 
   private unindexDependencies(subscriber: Subscriber): void {
-    for (const queue of subscriber.waitForQueues) {
+    for (const entry of subscriber.waitForQueues) {
+      const queue = waitForQueuesEntryQueue(entry);
       const waiting = this.dependents.get(queue);
       if (waiting === undefined) continue;
       waiting.delete(subscriber);
@@ -246,11 +249,11 @@ export class SubscriptionManager {
           deps = new Set();
           edges.set(current.queue, deps);
         }
-        for (const dep of current.waitForQueues) deps.add(dep);
+        for (const dep of current.waitForQueues) deps.add(waitForQueuesEntryQueue(dep));
       }
     }
     const seen = new Set<string>();
-    const stack = [...subscriber.waitForQueues];
+    const stack = subscriber.waitForQueues.map(waitForQueuesEntryQueue);
     let cycle = false;
     while (stack.length > 0 && !cycle) {
       const queue = stack.pop() as string;
@@ -268,7 +271,7 @@ export class SubscriptionManager {
           event: "dependency-cycle",
           queue: subscriber.queue,
           consumer: subscriber.consumerId,
-          waitForQueues: subscriber.waitForQueues,
+          waitForQueues: subscriber.waitForQueues.map(waitForQueuesEntryQueue),
         },
         "Dependency cycle detected; gated messages will wait forever unless a timeout is configured",
       );

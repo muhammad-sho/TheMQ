@@ -8,6 +8,10 @@ export const SERVER_VERSION = "3.5.0";
 export const CAPABILITIES = {
   /** Broker-enforced cross-queue dependency gate. */
   waitForQueues: true,
+  /** Optional `match` on Q.data inside a waitForQueues entry. */
+  waitForQueuesMatch: true,
+  /** `match.valueFrom` derives the match value from the source message. */
+  waitForQueuesMatchValueFrom: true,
   /** Optional timeout that releases a stuck dependency gate. */
   waitForQueuesTimeout: true,
   /** Delivery-count cap with a dead-letter queue. */

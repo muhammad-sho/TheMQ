@@ -32,6 +32,8 @@ import {
   WAIT_FOR_QUEUES_MAX,
   WAIT_FOR_QUEUES_TIMEOUT_MAX_MS,
   WAIT_FOR_QUEUES_TIMEOUT_MIN_MS,
+  waitForQueuesEntryQueue,
+  type WaitForQueuesEntry,
 } from "./types.js";
 
 export interface BrokerOptions {
@@ -100,12 +102,13 @@ export interface ConsumeOptions {
    */
   noExpiry?: boolean | undefined;
   /**
-   * Hold messages whose id still exists in any of these queues. A
-   * missing or acknowledged copy releases the message; a queued,
-   * delayed, or leased one keeps it in the ready list (never leased).
-   * Checked atomically at delivery time, so no client polling is needed.
+   * Hold messages while any dependency queue still satisfies the entry.
+   * A plain name holds while `Q` has the same message id; `{queue,match?}`
+   * can match a JSON value inside `Q.data`. Missing/acked/deleted copies
+   * release; ready, delayed, and leased pending copies keep it (never
+   * leased while waiting). Checked atomically at delivery time.
    */
-  waitForQueues?: string[] | undefined;
+  waitForQueues?: WaitForQueuesEntry[] | undefined;
   /**
    * Release a gated message after this many ms even if a dependency
    * still holds it (0/undefined uses the server default; 0 = forever).
@@ -682,13 +685,29 @@ export class BrokerService {
       // at zero (-1 keeps the stored value).
       opts.prefetch === undefined || opts.prefetch < 1 ? -1 : Math.min(opts.prefetch, PREFETCH_MAX);
     // A consumer can never depend on its own queue (that would block
-    // every delivery forever). Duplicates are harmless but pointless.
-    const waitForQueues = [
-      ...new Set((opts.waitForQueues ?? []).filter((name) => name !== queue)),
-    ].slice(0, WAIT_FOR_QUEUES_MAX);
-    const dependencyPrefixes = waitForQueues.map(
-      (name) => queueKeys(this.options.prefix, name).messagePrefix,
+    // every delivery forever). Self-queue entries are rejected at the
+    // API; the broker also filters them defensively.
+    const dependencies = (opts.waitForQueues ?? [])
+      .filter((entry) => waitForQueuesEntryQueue(entry) !== queue)
+      .slice(0, WAIT_FOR_QUEUES_MAX);
+    const dependencyPrefixes = dependencies.map(
+      (entry) => queueKeys(this.options.prefix, waitForQueuesEntryQueue(entry)).messagePrefix,
     );
+    // Flatten one dependency per 5 slots:
+    // prefix, hasMatch, matchKey, matchValueJson, valueFrom.
+    const depArgs: string[] = [];
+    for (let i = 0; i < dependencies.length; i += 1) {
+      const entry = dependencies[i] as WaitForQueuesEntry;
+      const match = typeof entry === "string" ? undefined : entry.match;
+      const hasMatch = match !== undefined;
+      depArgs.push(dependencyPrefixes[i] ?? "");
+      depArgs.push(hasMatch ? "1" : "0");
+      depArgs.push(match?.key ?? "");
+      // Literal `value` (any JSON) or '' when valueFrom is used. null -> "null".
+      const hasValue = match !== undefined && match.value !== undefined;
+      depArgs.push(hasMatch && hasValue ? JSON.stringify(match?.value ?? null) : "null");
+      depArgs.push(match?.valueFrom ?? "");
+    }
     const waitTimeoutMs = (() => {
       const raw = opts.waitForQueuesTimeoutMs ?? this.options.defaultWaitForQueuesTimeoutMs;
       if (!Number.isFinite(raw) || raw <= 0) return 0;
@@ -727,7 +746,7 @@ export class BrokerService {
         this.options.maxDeliveryAttempts,
         this.options.deadLetterQueue ?? "",
         dlq?.messagePrefix ?? "",
-        ...dependencyPrefixes,
+        ...depArgs,
       ]);
     } catch (err) {
       throw classifyBackendError(err, "consume messages");

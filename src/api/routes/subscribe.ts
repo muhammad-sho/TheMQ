@@ -4,6 +4,7 @@ import { frameToString } from "../frames.js";
 import { ackFrameSchema, requeueFrameSchema } from "../schemas/subscribe.js";
 import type { OutgoingMessage, SubscriberHandle } from "../../broker/subscriptions.js";
 import type { Json } from "../../broker/types.js";
+import type { WaitForQueuesEntry } from "../../broker/types.js";
 import { queueParamsSchema } from "../schemas/common.js";
 import { helloSchema } from "../schemas/subscribe.js";
 import { parseWith } from "./helpers.js";
@@ -296,11 +297,15 @@ export function registerSubscribeRoutes(app: AppInstance, services: ApiServices)
     async function subscribeOrFail(input: {
       consumerId?: string;
       prefetch?: number;
-      waitForQueues?: string[];
+      waitForQueues?: WaitForQueuesEntry[];
       waitForQueuesTimeoutMs?: number;
     }): Promise<SubscriberHandle | undefined> {
       try {
-        if (input.waitForQueues?.includes(queue)) {
+        if (
+          input.waitForQueues?.some(
+            (entry) => (typeof entry === "string" ? entry : entry.queue) === queue,
+          )
+        ) {
           await sendFrame(
             errorFrame(
               "PROTOCOL_ERROR",
@@ -348,7 +353,7 @@ export function registerSubscribeRoutes(app: AppInstance, services: ApiServices)
       | {
           consumerId?: string;
           prefetch?: number;
-          waitForQueues?: string[];
+          waitForQueues?: WaitForQueuesEntry[];
           waitForQueuesTimeoutMs?: number;
         }
       | undefined {

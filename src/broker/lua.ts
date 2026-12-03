@@ -62,6 +62,104 @@ local function place_waiting(ready, delayed, id, availableAt, now)
 end
 `;
 
+const WAITING_MATCH_HELPERS = `
+-- JSON helpers for waitForQueues dynamic matching.
+local function json_decode_safe(s)
+  if type(s) ~= 'string' or s == '' then return false, nil end
+  local ok, v = pcall(cjson.decode, s)
+  if ok then return true, v end
+  return false, nil
+end
+local function json_eq(a, b)
+  if a == cjson.null or b == cjson.null then return a == b end
+  if type(a) ~= type(b) then return false end
+  if type(a) == 'table' then
+    for k, v in pairs(a) do
+      if not json_eq(v, b[k]) then return false end
+    end
+    for k, _ in pairs(b) do
+      if a[k] == nil then return false end
+    end
+    return true
+  end
+  return a == b
+end
+local function parse_path(path)
+  local segments = {}
+  local i = 1
+  local n = #path
+  if path:sub(1, 1) == '$' then i = 2 end
+  while i <= n do
+    local c = path:sub(i, i)
+    if c == '.' then
+      i = i + 1
+    elseif c == '[' then
+      local close = i + 1
+      while close <= n and path:sub(close, close) ~= ']' do close = close + 1 end
+      local inside = path:sub(i + 1, close - 1)
+      if inside:sub(1, 1) == '"' and inside:sub(-1) == '"' then
+        inside = inside:sub(2, -2)
+      elseif inside:sub(1, 1) == "'" and inside:sub(-1) == "'" then
+        inside = inside:sub(2, -2)
+      end
+      table.insert(segments, inside)
+      i = close + 1
+    else
+      local j = i
+      while j <= n and path:sub(j, j) ~= '.' and path:sub(j, j) ~= '[' do j = j + 1 end
+      table.insert(segments, path:sub(i, j - 1))
+      i = j
+    end
+  end
+  return segments
+end
+local function get_path(obj, path)
+  if path == '' then
+    if type(obj) == 'table' and obj[''] ~= nil then return true, obj[''] end
+    return false, nil
+  end
+  local current = obj
+  local tokens = parse_path(path)
+  for _, key in ipairs(tokens) do
+    if type(current) ~= 'table' then return false, nil end
+    local value = current[key]
+    if value == nil then
+      local num = tonumber(key)
+      if num ~= nil and current[num + 1] ~= nil then
+        value = current[num + 1]
+      else
+        return false, nil
+      end
+    end
+    if value == nil then return false, nil end
+    current = value
+  end
+  return true, current
+end
+local function escape_glob(s)
+  return (s:gsub('([%*%?%[%]\\])', '\\%1'))
+end
+local function queue_has_match(prefix, key, matchValue)
+  local match = escape_glob(prefix) .. '*'
+  local cursor = '0'
+  repeat
+    local res = redis.call('SCAN', cursor, 'MATCH', match, 'COUNT', 200)
+    cursor = res[1]
+    for _, msgKey in ipairs(res[2]) do
+      local state = redis.call('HGET', msgKey, 'state')
+      if state == 'ready' or state == 'delayed' or state == 'unacked' then
+        local ok, data = json_decode_safe(redis.call('HGET', msgKey, 'data'))
+        if ok then
+          local found, value = get_path(data, key)
+          if found and json_eq(value, matchValue) then return true end
+        end
+      end
+    end
+  until cursor == '0'
+  return false
+end
+`;
+
 /** Promote due messages and reclaim expired leases (consume + sweep). */
 const QUEUE_SCAN_HELPERS = `
 local function promote_due(ready, delayed, msgPrefix, now, scan)
@@ -260,7 +358,8 @@ return {'OK', state, upserted, createdAt}
  * ARGV: queue, consumer, count, prefetch(-1 = keep), visibilityMs
  *       (-1 = no deadline), now, maxScan, msgPrefix, pendPrefix,
  *       defaultPrefetch, depCount, depTimeoutMs(0 = forever),
- *       maxAttempts, dlqQueue('' = disabled), dlqMsgPrefix, depMsgPrefix...
+ *       maxAttempts, dlqQueue('' = disabled), dlqMsgPrefix,
+ *       [depPrefix, hasMatch, matchKey, matchValueJson, valueFrom] * depCount
  * Returns {'NOT_FOUND'} | {'OK', delivered, outstanding, id, data, deliveries, timedOut, ...}.
  *
  * A candidate whose id still exists in any dependency queue is put back
@@ -269,8 +368,16 @@ return {'OK', state, upserted, createdAt}
  * capacity and cannot expire. `depTimeoutMs` optionally releases the gate
  * (with timedOut=1) so a missing/cyclic dependency can never wedge the
  * queue forever.
+ *
+ * When `hasMatch` is set for a dependency, instead of same-id `EXISTS`,
+ * any pending (ready/delayed/unacked) message in that queue whose
+ * `data` has `matchKey` (top-level key or JSON path) equal to the match
+ * value holds the source. The value is a literal JSON `matchValueJson`
+ * or derived from the source message via `valueFrom` (e.g. `id`,
+ * `data.<key>`). Source id/data are not modified. `matchKey` is not
+ * message id.
  */
-export const CONSUME_SCRIPT = `${META_HELPERS}${DEAD_LETTER_HELPER}${QUEUE_SCAN_HELPERS}
+export const CONSUME_SCRIPT = `${META_HELPERS}${DEAD_LETTER_HELPER}${WAITING_MATCH_HELPERS}${QUEUE_SCAN_HELPERS}
 if redis.call('SISMEMBER', KEYS[1], ARGV[1]) == 0 then
   return {'NOT_FOUND'}
 end
@@ -318,12 +425,43 @@ for i = 1, allowed do
   end
   local m = ARGV[8] .. id
   if redis.call('EXISTS', m) == 1 and redis.call('HGET', m, 'state') == 'ready' then
+    local sourceOk, sourceData = json_decode_safe(redis.call('HGET', m, 'data'))
+    if not sourceOk then sourceData = cjson.null end
+    local source = {
+      id = id,
+      queue = ARGV[1],
+      data = sourceData,
+      state = redis.call('HGET', m, 'state') or 'ready',
+      consumer = redis.call('HGET', m, 'consumer') or '',
+      deliveries = tonumber(redis.call('HGET', m, 'deliveries')) or 0,
+      availableAt = tonumber(redis.call('HGET', m, 'availableAt')) or 0,
+      visibleAt = tonumber(redis.call('HGET', m, 'visibleAt')) or 0,
+      createdAt = tonumber(redis.call('HGET', m, 'createdAt')) or 0,
+      updatedAt = tonumber(redis.call('HGET', m, 'updatedAt')) or 0,
+    }
     local blocked = false
     for d = 1, depCount do
-      if redis.call('EXISTS', ARGV[15 + d] .. id) == 1 then
-        blocked = true
-        break
+      local b = 15 + (d - 1) * 5
+      local prefix = ARGV[b + 1]
+      local hasMatch = tonumber(ARGV[b + 2]) == 1
+      if hasMatch then
+        local matchKey = ARGV[b + 3]
+        local matchValueJson = ARGV[b + 4]
+        local valueFrom = ARGV[b + 5]
+        local matchValue = cjson.null
+        local hasValue = false
+        if valueFrom ~= '' then
+          local found, v = get_path(source, valueFrom)
+          if found then hasValue = true; matchValue = v end
+        else
+          local ok, v = json_decode_safe(matchValueJson)
+          if ok then hasValue = true; matchValue = v end
+        end
+        if hasValue then blocked = queue_has_match(prefix, matchKey, matchValue) end
+      else
+        blocked = redis.call('EXISTS', prefix .. id) == 1
       end
+      if blocked then break end
     end
     local timedOut = 0
     if blocked then

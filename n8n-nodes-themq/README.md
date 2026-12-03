@@ -139,6 +139,20 @@ holds back newer messages in that same queue until it can be delivered. Do not
 list the trigger's own queue, and do not make two triggers wait on each other
 — that deadlocks both.
 
+**Dynamic data matching.** Comma-separated queue names keep working. Add
+**Match Key** to hold while any listed queue has a pending message whose
+`data` key/path equals the match value. **Match Key** is an arbitrary JSON
+key inside `Q.data`, not message id; supports top-level keys or JSON paths.
+**Match Value** is any literal JSON value (string, number, boolean, `null`,
+object, array); no value is hardcoded. **Match Value From** (optional,
+mutually exclusive with **Match Value**) derives the value from the source
+message, e.g. `id` or `data.<key>`. When Match Key is set, the node sends
+`waitForQueues` object entries `{queue, match:{key, value}}` or
+`{queue, match:{key, valueFrom}}`; otherwise plain queue names. Source
+message id/data are not changed. `Wait for Queues` timeout, FIFO, self-queue
+rejection, ack/delete-not-delivered semantics, `laterMessageNode`, and
+message id/onConflict are unaffected.
+
 This option requires a TheMQ server with dependency-gate support
 (**3.4.0+**).
 

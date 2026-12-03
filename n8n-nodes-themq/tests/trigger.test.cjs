@@ -156,6 +156,59 @@ test("waitForQueues is forwarded in hello", async () => {
   }
 });
 
+test("waitForQueues match key/value produces object form", async () => {
+  const server = await startServer();
+  const emitted = [];
+  try {
+    const trigger = new TheMqTrigger();
+    const ctx = context(
+      `http://127.0.0.1:${server.port}`,
+      {
+        acknowledge: "immediately",
+        waitForQueues: "fallback",
+        waitForQueuesMatchKey: "k",
+        waitForQueuesMatchValue: "V",
+      },
+      emitted,
+      "production",
+    );
+    const response = await trigger.trigger.call(ctx);
+    await new Promise((r) => setTimeout(r, 50));
+    await response.closeFunction();
+    const hello = server.hellos[0];
+    assert.deepEqual(hello.waitForQueues, [{ queue: "fallback", match: { key: "k", value: "V" } }]);
+  } finally {
+    server.wss.close();
+  }
+});
+
+test("waitForQueues match valueFrom is forwarded", async () => {
+  const server = await startServer();
+  const emitted = [];
+  try {
+    const trigger = new TheMqTrigger();
+    const ctx = context(
+      `http://127.0.0.1:${server.port}`,
+      {
+        acknowledge: "immediately",
+        waitForQueues: "fallback",
+        waitForQueuesMatchKey: "k",
+        waitForQueuesMatchValueFrom: "data.id",
+      },
+      emitted,
+      "production",
+    );
+    const response = await trigger.trigger.call(ctx);
+    await new Promise((r) => setTimeout(r, 50));
+    await response.closeFunction();
+    assert.deepEqual(server.hellos[0].waitForQueues, [
+      { queue: "fallback", match: { key: "k", valueFrom: "data.id" } },
+    ]);
+  } finally {
+    server.wss.close();
+  }
+});
+
 test("laterMessageNode acknowledges on a successful run", async () => {
   const server = await startServer();
   const emitted = [];

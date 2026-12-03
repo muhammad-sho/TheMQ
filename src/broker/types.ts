@@ -117,6 +117,30 @@ export const CONSUME_COUNT_MAX = 1000;
 export const TTL_MAX_MS = 2_592_000_000;
 /** Max dependency queues a consumer may wait on per delivery. */
 export const WAIT_FOR_QUEUES_MAX = 20;
+
+/** Optional dynamic match inside a dependency queue's message `data`. */
+export interface WaitForQueuesMatch {
+  /** JSON key inside `Q.data`; top-level key or JSON path. Not message id. */
+  key: string;
+  /** Value to match (any JSON). Mutually exclusive with `valueFrom`. */
+  value?: unknown;
+  /**
+   * Derive the value dynamically from the source message, e.g. `id`
+   * or `data.<key>` (JSON path). Mutually exclusive with `value`.
+   */
+  valueFrom?: string | undefined;
+}
+
+/**
+ * One `waitForQueues` entry: a plain queue name (hold while Q has the
+ * same message id) or an object with an optional `match` on Q data.
+ */
+export type WaitForQueuesEntry = string | { queue: string; match?: WaitForQueuesMatch | undefined };
+
+/** Queue name referenced by a `waitForQueues` entry. */
+export function waitForQueuesEntryQueue(entry: WaitForQueuesEntry): string {
+  return typeof entry === "string" ? entry : entry.queue;
+}
 /** Bounds for the optional dependency-wait timeout (0 = wait forever). */
 export const WAIT_FOR_QUEUES_TIMEOUT_MIN_MS = 100;
 export const WAIT_FOR_QUEUES_TIMEOUT_MAX_MS = 86_400_000;

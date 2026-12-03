@@ -34,6 +34,30 @@ export const publishMessageSchema = z
   })
   .strict();
 
+/** Optional match inside a dependency queue's message `data`. */
+export const waitForQueuesMatchSchema = z
+  .object({
+    /** JSON key inside `Q.data`; top-level key or JSON path. Not message id. */
+    key: z.string(),
+    /** Value to match (any JSON value). Mutually exclusive with `valueFrom`. */
+    value: z.json().optional(),
+    /** Derive value from the source message, e.g. `id` or `data.<key>`. */
+    valueFrom: z.string().min(1).optional(),
+  })
+  .strict()
+  .refine((match) => !(match.value !== undefined && match.valueFrom !== undefined), {
+    message: "match.value and match.valueFrom are mutually exclusive.",
+  })
+  .refine((match) => match.value !== undefined || match.valueFrom !== undefined, {
+    message: "match requires `value` or `valueFrom`.",
+  });
+
+/** A `waitForQueues` entry: queue name, or `{queue, match?}`. */
+export const waitForQueuesEntrySchema = z.union([
+  queueNameSchema,
+  z.object({ queue: queueNameSchema, match: waitForQueuesMatchSchema.optional() }).strict(),
+]);
+
 /** Consume body: one-shot pull for a competing consumer (lease + prefetch control). */
 export const consumeSchema = z
   .object({
@@ -49,8 +73,8 @@ export const consumeSchema = z
       .optional(),
     /** Max messages leased to this consumer at once. */
     prefetch: z.number().int().min(1).max(PREFETCH_MAX).optional(),
-    /** Hold a message until these queues no longer contain its id. */
-    waitForQueues: z.array(queueNameSchema).max(WAIT_FOR_QUEUES_MAX).optional(),
+    /** Hold a message until these queues no longer satisfy the dependency. */
+    waitForQueues: z.array(waitForQueuesEntrySchema).max(WAIT_FOR_QUEUES_MAX).optional(),
     /**
      * Release the message if a dependency still holds it after this
      * many ms (0/omitted = wait forever). The delivered message carries

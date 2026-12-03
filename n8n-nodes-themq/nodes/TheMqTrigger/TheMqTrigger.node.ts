@@ -34,6 +34,12 @@ interface TriggerOptions {
   acknowledge?: AcknowledgeMode;
   maxConcurrentExecutions?: number;
   waitForQueues?: string;
+  /** Optional dynamic match applied to every selected dependency queue. */
+  waitForQueuesMatchKey?: string;
+  /** Literal JSON value to match (mutually exclusive with valueFrom). */
+  waitForQueuesMatchValue?: unknown;
+  /** Derive match value from source message, e.g. `id` or `data.<key>`. */
+  waitForQueuesMatchValueFrom?: string;
 }
 
 interface TheMqCredentials {
@@ -183,6 +189,30 @@ export class TheMqTrigger implements INodeType {
             description:
               "TheMQ withholds a message until these queues no longer contain a message with the same ID. The broker checks atomically at delivery time (no polling) and keeps the message unleased while it waits. Comma-separated; leave empty to disable. Requires TheMQ 3.4.0+.",
           },
+          {
+            displayName: "Match Key",
+            name: "waitForQueuesMatchKey",
+            type: "string",
+            default: "",
+            description:
+              "Optional. Hold while any listed queue has a pending message whose `data` key/path equals Match Value. Not message id. Top-level key or JSON path. Leave empty for same-id matching.",
+          },
+          {
+            displayName: "Match Value",
+            name: "waitForQueuesMatchValue",
+            type: "json",
+            default: null,
+            description:
+              "Literal JSON value to match (any JSON; `null` allowed). Mutually exclusive with Match Value From.",
+          },
+          {
+            displayName: "Match Value From",
+            name: "waitForQueuesMatchValueFrom",
+            type: "string",
+            default: "",
+            description:
+              "Derive value from the source message instead of a literal, e.g. `id` or `data.<key>`. Mutually exclusive with Match Value.",
+          },
         ],
       },
       {
@@ -239,6 +269,24 @@ export class TheMqTrigger implements INodeType {
       );
     }
 
+    // Optional dynamic match applied to every selected dependency queue.
+    // String comma-separated names stay backward compatible; with a match
+    // key, entries become `{queue, match}` objects. `value` + `valueFrom`
+    // are mutually exclusive; `valueFrom` wins locally so both aren't sent.
+    const matchKey = (options.waitForQueuesMatchKey ?? "").trim();
+    const matchValueFrom = (options.waitForQueuesMatchValueFrom ?? "").trim();
+    let waitForQueues: Array<string | { queue: string; match?: unknown }> = waitForQueueNames;
+    if (matchKey !== "") {
+      const matchValue = options.waitForQueuesMatchValue;
+      const match: Record<string, unknown> = { key: matchKey };
+      if (matchValueFrom !== "") {
+        match["valueFrom"] = matchValueFrom;
+      } else {
+        match["value"] = matchValue === undefined ? null : matchValue;
+      }
+      waitForQueues = waitForQueueNames.map((q) => ({ queue: q, match }));
+    }
+
     const credentials = (await this.getCredentials("theMqApi")) as unknown as TheMqCredentials;
     const baseUrl = normalizeBaseUrl(credentials.baseUrl ?? "");
     const apiToken = credentials.apiToken ?? "";
@@ -254,11 +302,24 @@ export class TheMqTrigger implements INodeType {
           baseURL: baseUrl,
           url: "/capabilities",
           json: true,
-        })) as { capabilities?: { waitForQueues?: boolean } };
+        })) as {
+          capabilities?: { waitForQueues?: boolean; waitForQueuesMatch?: boolean };
+        };
         if (caps?.capabilities?.waitForQueues === false) {
           throw new NodeOperationError(
             this.getNode(),
             "Wait for Queues requires TheMQ 3.4.0 or newer; this server does not support it.",
+          );
+        }
+        // Dynamic data matching requires a server that understands
+        // object-form `{queue, match}` entries. Only enforce when the
+        // server publishes a capability; older servers fall back to the
+        // protocol-error path. `/capabilities` 404 (pre-3.5.0) is
+        // handled above. Match needs a server that supports it.
+        if (matchKey !== "" && caps?.capabilities?.waitForQueuesMatch === false) {
+          throw new NodeOperationError(
+            this.getNode(),
+            "Wait for Queues Match Key requires a TheMQ server with `waitForQueuesMatch` support.",
           );
         }
       } catch (error) {
@@ -581,7 +642,7 @@ export class TheMqTrigger implements INodeType {
         JSON.stringify({
           action: "hello",
           prefetch: helloPrefetch,
-          ...(waitForQueueNames.length > 0 ? { waitForQueues: waitForQueueNames } : {}),
+          ...(waitForQueues.length > 0 ? { waitForQueues } : {}),
         }),
       );
       const ready = await waitReady(candidate).catch((error: unknown) => {

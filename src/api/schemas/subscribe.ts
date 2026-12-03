@@ -5,8 +5,8 @@ import {
   WAIT_FOR_QUEUES_TIMEOUT_MAX_MS,
   WAIT_FOR_QUEUES_TIMEOUT_MIN_MS,
 } from "../../broker/types.js";
-import { consumerIdSchema, messageIdSchema, queueNameSchema } from "./common.js";
-import { requeueBodySchema } from "./messages.js";
+import { consumerIdSchema, messageIdSchema } from "./common.js";
+import { requeueBodySchema, waitForQueuesEntrySchema } from "./messages.js";
 
 /** First frame a persistent consumer must send after connecting. */
 export const helloSchema = z
@@ -15,11 +15,12 @@ export const helloSchema = z
     consumerId: consumerIdSchema.optional(),
     prefetch: z.number().int().min(1).max(PREFETCH_MAX).optional(),
     /**
-     * Queues whose copy of a message id must be gone before that message
-     * is delivered. Checked atomically by the broker at consume time, so
-     * the message is never leased while it waits.
+     * Dependencies checked atomically by the broker at consume time, so
+     * the message is never leased while it waits. A plain name holds
+     * while `Q` has the same message id; `{queue, match?}` can match a
+     * JSON value inside `Q.data` instead.
      */
-    waitForQueues: z.array(queueNameSchema).max(WAIT_FOR_QUEUES_MAX).optional(),
+    waitForQueues: z.array(waitForQueuesEntrySchema).max(WAIT_FOR_QUEUES_MAX).optional(),
     /** Release after this many ms if a dependency still holds the id. */
     waitForQueuesTimeoutMs: z
       .number()

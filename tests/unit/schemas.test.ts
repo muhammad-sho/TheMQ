@@ -13,6 +13,72 @@ describe("broker schemas", () => {
     expect(helloSchema.safeParse({ action: "hello", waitForQueues: ["a:b"] }).success).toBe(false);
   });
 
+  it("accepts string and object waitForQueues forms with optional match", () => {
+    expect(consumeSchema.safeParse({ waitForQueues: ["Q"] }).success).toBe(true);
+    expect(consumeSchema.safeParse({ waitForQueues: [{ queue: "Q" }] }).success).toBe(true);
+    expect(
+      consumeSchema.safeParse({
+        waitForQueues: [{ queue: "Q", match: { key: "k", value: "V" } }],
+      }).success,
+    ).toBe(true);
+    expect(
+      consumeSchema.safeParse({
+        waitForQueues: [{ queue: "Q", match: { key: "k", value: null } }],
+      }).success,
+    ).toBe(true);
+    expect(
+      consumeSchema.safeParse({
+        waitForQueues: [{ queue: "Q", match: { key: "k", value: { x: [1, 2] } } }],
+      }).success,
+    ).toBe(true);
+    expect(
+      consumeSchema.safeParse({
+        waitForQueues: [{ queue: "Q", match: { key: "k", valueFrom: "id" } }],
+      }).success,
+    ).toBe(true);
+    expect(
+      consumeSchema.safeParse({
+        waitForQueues: [{ queue: "Q", match: { key: "k", valueFrom: "data.k" } }],
+      }).success,
+    ).toBe(true);
+    // match key not message id; string form still backward compatible
+    expect(consumeSchema.safeParse(["Q"]).success).toBe(false);
+    expect(
+      consumeSchema.safeParse({
+        waitForQueues: ["Q", { queue: "Q", match: { key: "k", value: 1 } }],
+      }).success,
+    ).toBe(true);
+  });
+
+  it("rejects invalid match: value+valueFrom, missing value, unknown fields", () => {
+    expect(
+      consumeSchema.safeParse({
+        waitForQueues: [{ queue: "Q", match: { key: "k", value: 1, valueFrom: "id" } }],
+      }).success,
+    ).toBe(false);
+    expect(
+      consumeSchema.safeParse({ waitForQueues: [{ queue: "Q", match: { key: "k" } }] }).success,
+    ).toBe(false);
+    expect(
+      consumeSchema.safeParse({
+        waitForQueues: [{ queue: "Q", match: { key: "k", value: 1, extra: 2 } }],
+      }).success,
+    ).toBe(false);
+    expect(
+      consumeSchema.safeParse({ waitForQueues: [{ queue: "Q", match: { value: 1 } }] }).success,
+    ).toBe(false);
+    expect(
+      consumeSchema.safeParse({
+        waitForQueues: [{ queue: "Q", match: { key: "k", valueFrom: "" } }],
+      }).success,
+    ).toBe(false);
+    expect(
+      consumeSchema.safeParse({
+        waitForQueues: [{ queue: "Q", match: { key: "k", value: 1 }, extra: 1 }],
+      }).success,
+    ).toBe(false);
+  });
+
   it("accepts a bounded waitForQueues timeout", () => {
     expect(
       consumeSchema.safeParse({ waitForQueues: ["x"], waitForQueuesTimeoutMs: 5000 }).success,

@@ -194,11 +194,32 @@ publish first).
   outstanding leases; a consumer at its cap receives zero messages until
   it settles some.
 - `waitForQueues` (optional array, max 20) — hold a message while any
-  listed queue still contains its id. The dependency check runs inside
+  listed dependency is still pending. The dependency check runs inside
   the atomic consume script, so a gated message is never leased; it is
-  delivered once every queue releases the id. The consumer's own queue
-  is ignored. FIFO applies: a gated head message also holds back newer
-  messages in the same queue.
+  delivered once every dependency releases. The consumer's own queue is
+  ignored/rejected. FIFO applies: a gated head message also holds back
+  newer messages in the same queue.
+  Each entry is either a **string queue name** (hold while `Q` contains a
+  message with the same id; current behavior) or an **object**:
+  ```json
+  { "queue": "Q", "match": { "key": "K", "value": "V" } }
+  ```
+  `match` is optional; omitted (or `{queue:"Q"}`) → same-id. `match.key`
+  is an arbitrary JSON key inside `Q.data`, not message id; supports a
+  top-level key or JSON path (`a.b`, `a[0].c`, `["a.b"]`). `match.value`
+  may be any JSON value (string, number, boolean, `null`, object, array);
+  no value is hardcoded. `match.valueFrom` (optional, mutually exclusive
+  with `match.value`) derives the value dynamically from the source
+  message, e.g. `"id"` or `"data.<key>"` (JSON path). `key` and `value`
+  are independent. `match` applies only to `Q`, not to whether the
+  source message is emitted; source id/data are unchanged.
+  A source is held while **any** pending `Q` message satisfies the match
+  (ready, delayed, or unacked); released when no matching `Q` message
+  remains. A merely delivered message is still pending; only
+  **ack/delete** (processed) releases; a requeued/redelivered `Q`
+  message keeps holding. `Q.id` need not match source id when `match`
+  is used. `waitForQueuesTimeoutMs`, self-queue rejection, FIFO, and
+  timeout behavior are unchanged.
 - `waitForQueuesTimeoutMs` (optional; 0/omitted = wait forever) — release
   a gated message after this many ms even if a dependency still holds
   it. The message is then delivered with `dependencyTimedOut: true`.
@@ -233,14 +254,16 @@ connection drops. `visibleAt` is therefore `0` on subscribed messages.
 
 Hello fields: `consumerId` (optional, generated when omitted),
 `prefetch` (1–1000, default `DEFAULT_PREFETCH`), and
-`waitForQueues` (optional array of up to 20 queue names; the broker
-withholds a message while any of those queues still contains its id —
-the same dependency gate as HTTP consume, but pushed, with no polling
-and no lease held while waiting), plus `waitForQueuesTimeoutMs`.
-Listing the consumer's own queue is a protocol error. The first frame
-must be `hello` (10 s grace, then the socket closes with code `4400`).
-Inbound frames are capped (`MAX_MESSAGE_BYTES` payload + a per-socket
-rate limit; excess closes with `1008`); output is sent in order.
+`waitForQueues` (optional array of up to 20 entries; same shape as HTTP
+consume: plain names for same-id, or `{queue, match?}` with `match.key`
+
+- `match.value` / `match.valueFrom` for dynamic JSON matching inside
+  `Q.data`. Broker withholds while any dependency is pending; pushed, no
+  polling, no lease held while waiting), plus `waitForQueuesTimeoutMs`.
+  Listing the consumer's own queue is a protocol error. The first frame
+  must be `hello` (10 s grace, then the socket closes with code `4400`).
+  Inbound frames are capped (`MAX_MESSAGE_BYTES` payload + a per-socket
+  rate limit; excess closes with `1008`); output is sent in order.
 
 Client actions:
 
