@@ -31,12 +31,23 @@ function n8nApiBaseUrl(raw: string | undefined): string {
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
+  if (typeof value === "string") {
+    try {
+      const parsed = JSON.parse(value) as unknown;
+      if (typeof parsed === "object" && parsed !== null) return parsed as Record<string, unknown>;
+    } catch {
+      return {};
+    }
+  }
   return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
 }
 
 /** Scan one execution for `messageId` anywhere in its run data. */
 function executionHasMessage(execution: unknown, messageId: string): boolean {
-  const runData = asRecord(asRecord(asRecord(execution).data).resultData).runData;
+  const executionRecord = asRecord(execution);
+  const data = asRecord(executionRecord.data);
+  const resultData = asRecord(data.resultData ?? executionRecord.resultData);
+  const runData = resultData.runData ?? executionRecord.runData;
   const runs = asRecord(runData);
   for (const key of Object.keys(runs)) {
     const nodeRuns = runs[key];
@@ -48,9 +59,13 @@ function executionHasMessage(execution: unknown, messageId: string): boolean {
         if (!Array.isArray(branch)) continue;
         for (const item of branch) {
           const json = asRecord(asRecord(item).json);
-          if (json["messageId"] === messageId) return true;
+          const nestedJson = asRecord(json.json);
+          if (json["messageId"] === messageId || nestedJson["messageId"] === messageId) return true;
+          // `json` itself can be a serialized object on some n8n versions.
+          if (asRecord(json["json"])["messageId"] === messageId) return true;
           // Trigger outputs sometimes nest id under `id`.
           if (json["id"] === messageId && json["queue"] !== undefined) return true;
+          if (nestedJson["id"] === messageId && nestedJson["queue"] !== undefined) return true;
         }
       }
     }
@@ -324,6 +339,17 @@ export class TheMq implements INodeType {
           "What to do when the message is leased to a consumer. Cancel options settle the message; they must not cancel the workflow running this Delete node.",
       },
       {
+        displayName: "Holder Execution ID",
+        name: "holderExecutionId",
+        type: "string",
+        default: "",
+        displayOptions: {
+          show: { operation: ["delete"], processingAction: ["cancel_ack", "cancel_requeue"] },
+        },
+        description:
+          "Optional explicit n8n execution id to stop (`{{ $execution.id }}` from the holding execution). If empty, scan n8n executions for the message id.",
+      },
+      {
         displayName: "Options",
         name: "options",
         type: "collection",
@@ -456,6 +482,10 @@ export class TheMq implements INodeType {
             this.getNodeParameter("processingAction", i, "skip"),
             "skip",
           );
+          const explicitHolderExecutionId = strParam(
+            this.getNodeParameter("holderExecutionId", i, ""),
+            "",
+          );
           const requestContext = { itemIndex: i, operation, queue, messageId };
           try {
             await request.call(
@@ -526,12 +556,17 @@ export class TheMq implements INodeType {
 
               // Find the holding execution BEFORE settling. n8n does not
               // expose the emitted execution id to the trigger in-process.
-              holderExecutionId = await findExecutionForMessage(
-                this,
-                n8nApiBase,
-                messageId,
-                selfExecutionId,
-              );
+              if (explicitHolderExecutionId !== "" && explicitHolderExecutionId !== selfExecutionId) {
+                // Explicit id (e.g. passed from the holding execution).
+                holderExecutionId = explicitHolderExecutionId;
+              } else {
+                holderExecutionId = await findExecutionForMessage(
+                  this,
+                  n8nApiBase,
+                  messageId,
+                  selfExecutionId,
+                );
+              }
               if (holderExecutionId === undefined) {
                 throw new NodeOperationError(
                   this.getNode(),
