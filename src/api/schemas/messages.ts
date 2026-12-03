@@ -98,8 +98,27 @@ export const requeueBodySchema = z
   .object({
     data: z.json().optional(),
     ttlMs: z.number().int().min(0).max(TTL_MAX_MS).optional(),
+    /**
+     * Ask TheMQ to notify the consumer holding the lease that its
+     * workflow should be cancelled. Only consumers that declared
+     * `cancelExecution` in their hello frame act on it.
+     */
+    cancelHolder: z.boolean().optional(),
+    /** Execution that must never be cancelled (e.g. the settling caller). */
+    exceptExecutionId: z.string().min(1).max(200).optional(),
   })
   .strict();
+
+/** Ack body: optional request to cancel the workflow holding the lease. */
+export const ackBodySchema = z
+  .object({
+    cancelHolder: z.boolean().optional(),
+    /** Execution that must never be cancelled (e.g. the settling caller). */
+    exceptExecutionId: z.string().min(1).max(200).optional(),
+  })
+  // Ack previously ignored the body; keep accepting legacy extras such
+  // as `consumerId` while still validating `cancelHolder`.
+  .passthrough();
 
 /** Change/reset a waiting message's TTL (ms from now; 0 = immediately available). */
 export const setTtlSchema = z

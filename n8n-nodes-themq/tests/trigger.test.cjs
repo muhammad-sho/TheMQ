@@ -106,7 +106,11 @@ function context(baseUrl, options, emitted, mode = "manual") {
     helpers: {
       requestWithAuthentication: {
         call: async () => ({
-          capabilities: { waitForQueues: true, waitForQueuesMatch: true, waitForQueuesMatchValueFrom: true },
+          capabilities: {
+            waitForQueues: true,
+            waitForQueuesMatch: true,
+            waitForQueuesMatchValueFrom: true,
+          },
         }),
       },
       createDeferredPromise: deferred,

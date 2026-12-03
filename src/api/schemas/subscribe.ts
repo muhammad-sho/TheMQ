@@ -28,6 +28,11 @@ export const helloSchema = z
       .min(WAIT_FOR_QUEUES_TIMEOUT_MIN_MS)
       .max(WAIT_FOR_QUEUES_TIMEOUT_MAX_MS)
       .optional(),
+    /**
+     * Consumer can stop the workflow processing a message when asked.
+     * Set by clients that support the server's `cancelExecution` frame.
+     */
+    cancelExecution: z.boolean().optional(),
   })
   .strict();
 

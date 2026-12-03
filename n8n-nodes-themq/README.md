@@ -16,7 +16,8 @@ a lightweight, Redis-backed message broker built around queues and consumers.
 - TheMQ **3.0.0 or newer**, reachable from n8n. The **Wait for Queues**
   option requires TheMQ **3.4.0 or newer** (feature-checked via
   `GET /capabilities` on TheMQ **3.5.0+**; older servers fall back to a
-  protocol-error check). A TheMQ API token.
+  protocol-error check). Delete's **Cancel Workflow** options require TheMQ
+  **3.7.0 or newer**. A TheMQ API token.
 
 ## Install
 
@@ -121,9 +122,10 @@ the limit when your workflow can safely run in parallel.
 Use this when several queues can hold the same message ID but only one queue
 should process it at a time.
 
-Set **Wait for Queues** to one or more comma-separated queue names. The
-TheMQ broker checks those queues for the same ID before it hands the message
-to the trigger:
+Set **Wait for Queues** (one option) → **Queues** to one or more
+comma-separated queue names. The TheMQ broker checks those queues before it
+hands the message to the trigger. **Match Pattern** chooses what counts as
+pending (see below).
 
 - If the ID is **missing** or **acknowledged** there, the message is delivered
   immediately.
@@ -139,19 +141,24 @@ holds back newer messages in that same queue until it can be delivered. Do not
 list the trigger's own queue, and do not make two triggers wait on each other
 — that deadlocks both.
 
-**Dynamic data matching.** Comma-separated queue names keep working. Add
-**Match Key** to hold while any listed queue has a pending message whose
-`data` key/path equals the match value. **Match Key** is an arbitrary JSON
-key inside `Q.data`, not message id; supports top-level keys or JSON paths.
-**Match Value** is any literal JSON value (string, number, boolean, `null`,
-object, array); no value is hardcoded. **Match Value From** (optional,
-mutually exclusive with **Match Value**) derives the value from the source
-message, e.g. `id` or `data.<key>`. When Match Key is set, the node sends
-`waitForQueues` object entries `{queue, match:{key, value}}` or
-`{queue, match:{key, valueFrom}}`; otherwise plain queue names. Source
-message id/data are not changed. `Wait for Queues` timeout, FIFO, self-queue
-rejection, ack/delete-not-delivered semantics, `laterMessageNode`, and
-message id/onConflict are unaffected.
+**Match Pattern.** `Same Message ID` (default) holds while `Q` has a
+pending message with the same id. `Message Data` uses sub-options
+**Match Key** + **Match Value** or **Match Value From** (not separate
+top-level options):
+
+- **Match Key** — arbitrary JSON key inside `Q.data`, not message id;
+  top-level key or JSON path.
+- **Match Value** — any literal JSON (string, number, boolean, `null`,
+  object, array); no value hardcoded. Mutually exclusive with **Match
+  Value From**.
+- **Match Value From** — derive value from the source message, e.g. `id`
+  or `data.<key>`. Mutually exclusive with **Match Value**.
+
+When Message Data is selected, the node sends `waitForQueues` object
+entries `{queue, match:{key, value}}` / `{queue, match:{key, valueFrom}}`;
+comma-separated queue names otherwise. Source id/data unchanged. `Wait for
+Queues` timeout, FIFO, self-queue rejection, ack/delete-not-delivered,
+`laterMessageNode`, message id, `onConflict` unaffected.
 
 This option requires a TheMQ server with dependency-gate support
 (**3.4.0+**).
@@ -249,17 +256,37 @@ immediately. Empty options requeue with the original details.
 (processing), **If the Message Is Processing** decides what happens:
 
 - **Skip** — leave it untouched and return `skipped: true`.
-- **Cancel Workflow and Acknowledge** — acknowledge the message, then stop the
-  current n8n execution so no downstream nodes run. The message is not requeued.
-- **Cancel Workflow and Requeue** — return the message to the queue, then stop
-  the current n8n execution.
+- **Cancel Workflow and Acknowledge** — acknowledge the message; cancels the
+  workflow holding the message, **not** the workflow running this Delete node;
+  the message is not requeued.
+- **Cancel Workflow and Requeue** — return the message to the queue; cancels
+  the workflow holding the message, **not** the workflow running this Delete
+  node.
 
 **If the Message Does Not Exist** defaults to **Skip**, returning
 `{"skipped": true, "state": "not_exist"}` instead of failing with a 404. Choose
 **Error** to keep the old NOT_FOUND behavior.
 
-Cancellation always stops the execution, even when the node is set to continue
-on failure.
+**How cancellation reaches the other workflow.** The trigger stays simple; the
+**Delete node does everything**. The trigger only holds the message and exposes
+its `queue`, `messageId`, `consumerId`, `workflowId`, `triggerNode`, and
+`deliveryCount`. But n8n does **not** expose the emitted execution id to a
+trigger in-process, so Delete cannot read a saved `executionId` from TheMQ.
+
+1. On **this Delete node**, add an **n8n API** credential (API key with
+   execution **read** + **stop** scopes plus Base URL ending in `/api/v1`).
+   No n8n API credential is needed on the trigger. This is required only for
+   the Cancel Workflow options.
+2. Delete finds the running/waiting execution whose trigger output carries
+   that `messageId` (and never selects the Delete execution itself).
+3. Delete settles the message (ack or requeue) **without cancelling itself**.
+4. Delete calls `POST /api/v1/executions/{holderExecutionId}/stop`.
+
+The node outputs `holderExecutionId`, `executionCancelled`, and
+`currentWorkflowCancelled: false`. `executionCancelled` means n8n accepted the
+stop request, not a guaranteed rollback; it reports `false` if stopping fails.
+If no holding execution is found before settling, Delete refuses instead of
+silently dropping the message.
 
 ## Examples
 

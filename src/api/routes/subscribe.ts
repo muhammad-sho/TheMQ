@@ -299,6 +299,7 @@ export function registerSubscribeRoutes(app: AppInstance, services: ApiServices)
       prefetch?: number;
       waitForQueues?: WaitForQueuesEntry[];
       waitForQueuesTimeoutMs?: number;
+      cancelExecution?: boolean;
     }): Promise<SubscriberHandle | undefined> {
       try {
         if (
@@ -332,6 +333,18 @@ export function registerSubscribeRoutes(app: AppInstance, services: ApiServices)
             }
             void sendFrame({ type: "message", ...message });
           },
+          cancelExecution: input.cancelExecution === true,
+          notifyCancel: (messageId: string, deliveryCount: number, exceptExecutionId?: string) => {
+            if (socket.readyState !== WebSocket.OPEN) {
+              throw new Error("subscriber socket is not open");
+            }
+            void sendFrame({
+              type: "cancel",
+              id: messageId,
+              deliveryCount,
+              ...(exceptExecutionId !== undefined ? { exceptExecutionId } : {}),
+            });
+          },
         });
       } catch (err) {
         if (err instanceof ApiError) {
@@ -355,6 +368,7 @@ export function registerSubscribeRoutes(app: AppInstance, services: ApiServices)
           prefetch?: number;
           waitForQueues?: WaitForQueuesEntry[];
           waitForQueuesTimeoutMs?: number;
+          cancelExecution?: boolean;
         }
       | undefined {
       const result = helloSchema.safeParse(record);
@@ -372,6 +386,9 @@ export function registerSubscribeRoutes(app: AppInstance, services: ApiServices)
           : {}),
         ...(result.data.waitForQueuesTimeoutMs !== undefined
           ? { waitForQueuesTimeoutMs: result.data.waitForQueuesTimeoutMs }
+          : {}),
+        ...(result.data.cancelExecution !== undefined
+          ? { cancelExecution: result.data.cancelExecution }
           : {}),
       };
     }
@@ -434,7 +451,8 @@ export function registerSubscribeRoutes(app: AppInstance, services: ApiServices)
           ...(parsed.data.ttlMs !== undefined ? { ttlMs: parsed.data.ttlMs } : {}),
         };
         try {
-          const requeued = await broker.requeue(queue, id, extras);
+          // `holder` is an internal settlement detail, not protocol data.
+          const { holder: _holder, ...requeued } = await broker.requeue(queue, id, extras);
           void sendFrame({ type: "requeued", ...requeued });
         } catch (err) {
           if (err instanceof ApiError) {

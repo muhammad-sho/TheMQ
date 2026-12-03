@@ -49,6 +49,8 @@ messages with these fields:
 - `deliveryCount` — how many times the message was delivered;
   `redelivered` (`true` when delivered before) appears on consume output.
 - `consumerId` — current holder, `null` unless `unacked`.
+- `holder` — on `GET /queues/{queue}/messages/{id}` only:
+  `{"connected", "cancelExecution"}` for the current lease holder.
 
 ## Errors
 
@@ -75,14 +77,17 @@ so clients can detect support instead of probing errors:
 ```json
 {
   "service": "themq",
-  "version": "3.6.0",
+  "version": "3.7.0",
   "capabilities": {
     "waitForQueues": true,
+    "waitForQueuesMatch": true,
+    "waitForQueuesMatchValueFrom": true,
     "waitForQueuesTimeout": true,
     "deadLetterQueue": true,
     "upsert": true,
     "messageTtl": true,
-    "websocketSubscribe": true
+    "websocketSubscribe": true,
+    "holderCancellation": true
   },
   "limits": {
     "maxMessageBytes": 1048576,
@@ -260,6 +265,9 @@ consume: plain names for same-id, or `{queue, match?}` with `match.key`
 - `match.value` / `match.valueFrom` for dynamic JSON matching inside
   `Q.data`. Broker withholds while any dependency is pending; pushed, no
   polling, no lease held while waiting), plus `waitForQueuesTimeoutMs`.
+  Set `cancelExecution: true` when the client can stop the workflow that
+  is processing a message; only such consumers receive the
+  `cancelExecution` control frame described below.
   Listing the consumer's own queue is a protocol error. The first frame
   must be `hello` (10 s grace, then the socket closes with code `4400`).
   Inbound frames are capped (`MAX_MESSAGE_BYTES` payload + a per-socket
@@ -272,6 +280,25 @@ Client actions:
 | `{ "action": "ack", "id" }`                        | `{ "type": "acked", "id", "deliveries" }`                                                                 |
 | `{ "action": "requeue", "id", "data"?, "ttlMs"? }` | `{ "type": "requeued", "id", "queue", "requeued", "deadLettered", "state", "availableAt", "deliveries" }` |
 | `{ "action": "cancel" }`                           | `{ "type": "cancelled", "requeued" }`, then close `1000`                                                  |
+
+Acknowledging/requeueing a held message over HTTP with
+`{"cancelHolder": true}` also asks the consumer holding the lease to stop
+the workflow processing it. Capable consumers receive:
+
+```text
+Server →  { "type": "cancel", "id": "msg_123", "deliveryCount": 1,
+            "exceptExecutionId": "..."? }
+```
+
+`deliveryCount` identifies which delivery (and execution) to stop.
+`exceptExecutionId`, when set, names an execution that must **not** be
+cancelled (the settling caller); consumers must skip it.
+
+The signal is best-effort and sent only to a consumer that declared
+`cancelExecution: true` in `hello`. The settling call reports
+`cancelSignaled: true|false`; it means "the request was delivered", not
+"the execution is confirmed stopped". Consumers that cannot cancel simply
+receive no frame, and `cancelSignaled` is `false`.
 
 Violations and settle failures arrive as
 `{ "type": "error", "code", "message", "id"? }` and never close the socket.
@@ -316,6 +343,15 @@ deliveries}`). Queue + id identify the message; no owner needed.
   and `ttlMs` delays redelivery (`{id, queue, requeued: true, deadLettered,
 state, availableAt, deliveries}`). The next delivery keeps the same id with
   an incremented `deliveryCount` and `redelivered: true`.
+- Both bodies accept `{"cancelHolder": true}`. After settling, the broker
+  asks the _previous_ lease holder to cancel its workflow (see the
+  WebSocket control frame above) and returns `cancelSignaled` in the
+  response. `"exceptExecutionId"` (optional) is forwarded to the holder
+  and must never be cancelled.
+- `GET /queues/{queue}/messages/{id}` includes a `holder` object:
+  `{"connected": boolean, "cancelExecution": boolean}`. A Delete client
+  can use it to refuse a cancel request before dropping the lease. Older
+  servers omit `holder`.
 - Only leased (`unacked`) messages can be settled — otherwise `409`.
   Waiting messages (never picked up) are edited with upsert instead.
 - **Settle ownership.** Queue + id identify the message; **no consumer

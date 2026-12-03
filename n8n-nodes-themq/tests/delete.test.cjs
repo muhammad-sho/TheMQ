@@ -2,11 +2,11 @@
 
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { ManualExecutionCancelledError } = require("n8n-workflow");
 const { TheMq } = require("../dist/nodes/TheMq/TheMq.node.js");
 
 function context(params, behavior = {}) {
   const calls = [];
+  let deleteCalls = 0;
   return {
     calls,
     getInputData: () => [{ json: {} }],
@@ -18,41 +18,77 @@ function context(params, behavior = {}) {
       position: [0, 0],
       parameters: {},
     }),
-    getCredentials: async () => ({ baseUrl: "http://127.0.0.1:1" }),
+    getCredentials: async (type) => {
+      if (type === "n8nApi") {
+        return behavior.n8nApi ?? { baseUrl: "http://n8n.local", apiKey: "secret" };
+      }
+      return { baseUrl: "http://127.0.0.1:1" };
+    },
     getExecutionId: () => "exec-1",
     continueOnFail: () => behavior.continueOnFail ?? false,
     sendResponse: () => {},
+    logger: { warn: () => {} },
     helpers: {
       requestWithAuthentication: {
-        call: async (_thisArg, _credential, request) => {
-          calls.push(request);
+        call: async (_thisArg, credential, request) => {
+          calls.push({ ...request, credential });
 
+          // n8n public API (Delete-node-only cancellation).
+          if (credential === "n8nApi") {
+            if (request.method === "GET" && request.url === "/executions") {
+              if (behavior.noHoldingExecution) return { data: [], nextCursor: null };
+              return {
+                data: [
+                  {
+                    id: "holder-exec",
+                    status: "running",
+                    data: {
+                      resultData: {
+                        runData: {
+                          "TheMQ Trigger": [{ data: { main: [[{ json: { messageId: "msg" } }]] } }],
+                        },
+                      },
+                    },
+                  },
+                ],
+                nextCursor: null,
+              };
+            }
+            if (request.method === "POST" && request.url === "/executions/holder-exec/stop") {
+              if (behavior.stopFails) throw new Error("stop failed");
+              return {};
+            }
+            throw new Error(`Unexpected n8n API request: ${request.method} ${request.url}`);
+          }
+
+          // TheMQ API.
           if (request.method === "DELETE") {
+            deleteCalls += 1;
             if (behavior.notFound) {
               const error = new Error("Not found");
-              error.response = {
-                data: {
-                  error: {
-                    code: "NOT_FOUND",
-                    message: "message 'msg' not found.",
-                  },
-                },
-              };
+              error.response = { data: { error: { code: "NOT_FOUND", message: "not found." } } };
               throw error;
             }
-            if (behavior.conflict) {
+            if (behavior.conflict && (behavior.settleConflict !== true || deleteCalls === 1)) {
               const error = new Error("Conflict");
-              error.response = {
-                data: {
-                  error: {
-                    code: "CONFLICT",
-                    message: "Cannot delete a message while it is unacked.",
-                  },
-                },
-              };
+              error.response = { data: { error: { code: "CONFLICT", message: "unacked." } } };
               throw error;
             }
             return {};
+          }
+
+          if (request.method === "GET") {
+            return { id: "msg", queue: "q", state: "unacked", consumerId: "c1" };
+          }
+
+          if (
+            behavior.settleConflict &&
+            request.method === "POST" &&
+            (request.url.endsWith("/ack") || request.url.endsWith("/requeue"))
+          ) {
+            const error = new Error("Conflict");
+            error.response = { data: { error: { code: "CONFLICT", message: "ready now." } } };
+            throw error;
           }
 
           if (request.method === "POST" && request.url.endsWith("/ack")) {
@@ -107,37 +143,113 @@ test("skips a processing message when configured", async () => {
   assert.ok(!ctx.calls.some((call) => call.method === "POST"));
 });
 
-test("cancel_ack acknowledges and cancels the workflow", async () => {
+test("cancel_ack acknowledges and stops the holding execution", async () => {
   const ctx = context({ ...base, processingAction: "cancel_ack" }, { conflict: true });
 
-  await assert.rejects(
-    () => new TheMq().execute.call(ctx),
-    (error) => error instanceof ManualExecutionCancelledError,
-  );
+  const result = await new TheMq().execute.call(ctx);
 
-  assert.ok(ctx.calls.some((call) => call.method === "POST" && call.url.endsWith("/ack")));
+  assert.equal(result[0][0].json.settled, "acked");
+  assert.equal(result[0][0].json.executionCancelled, true);
+  assert.equal(result[0][0].json.holderExecutionId, "holder-exec");
+  assert.equal(result[0][0].json.currentWorkflowCancelled, false);
+  // Find execution, then ack, then stop. Plain ack (no cancelHolder).
+  const ack = ctx.calls.find((call) => call.method === "POST" && call.url.endsWith("/ack"));
+  assert.deepEqual(ack.body, {});
+  assert.ok(
+    ctx.calls.some(
+      (call) =>
+        call.credential === "n8nApi" &&
+        call.method === "POST" &&
+        call.url === "/executions/holder-exec/stop",
+    ),
+  );
   assert.ok(!ctx.calls.some((call) => call.method === "POST" && call.url.endsWith("/requeue")));
 });
 
-test("cancel_requeue requeues and cancels the workflow", async () => {
+test("cancel_requeue requeues and stops the holding execution", async () => {
   const ctx = context({ ...base, processingAction: "cancel_requeue" }, { conflict: true });
 
-  await assert.rejects(
-    () => new TheMq().execute.call(ctx),
-    (error) => error instanceof ManualExecutionCancelledError,
-  );
+  const result = await new TheMq().execute.call(ctx);
 
-  assert.ok(ctx.calls.some((call) => call.method === "POST" && call.url.endsWith("/requeue")));
+  assert.equal(result[0][0].json.settled, "requeued");
+  assert.equal(result[0][0].json.executionCancelled, true);
+  const requeue = ctx.calls.find((call) => call.method === "POST" && call.url.endsWith("/requeue"));
+  assert.deepEqual(requeue.body, {});
 });
 
-test("continueOnFail does not swallow workflow cancellation", async () => {
+test("cancel options require an n8n API credential on the Delete node", async () => {
   const ctx = context(
     { ...base, processingAction: "cancel_ack" },
-    { conflict: true, continueOnFail: true },
+    { conflict: true, n8nApi: { baseUrl: "", apiKey: "" } },
   );
 
   await assert.rejects(
     () => new TheMq().execute.call(ctx),
-    (error) => error instanceof ManualExecutionCancelledError,
+    (error) => error.message.includes("n8n API credential on this Delete node"),
   );
+  assert.ok(!ctx.calls.some((call) => call.method === "POST"));
+});
+
+test("cancel options refuse when no holding execution is found", async () => {
+  const ctx = context(
+    { ...base, processingAction: "cancel_ack" },
+    { conflict: true, noHoldingExecution: true },
+  );
+
+  await assert.rejects(
+    () => new TheMq().execute.call(ctx),
+    (error) => error.message.includes("a running execution holding message"),
+  );
+  // Refused before settling.
+  assert.ok(!ctx.calls.some((call) => call.method === "POST" && call.url.endsWith("/ack")));
+});
+
+test("cancel options never cancel the Delete execution", async () => {
+  const ctx = context({ ...base, processingAction: "cancel_ack" }, { conflict: true });
+
+  // A holding-execution scan that would match id "exec-1" (this execution)
+  // must skip it; our mock returns "holder-exec", but assert no stop on exec-1.
+  const result = await new TheMq().execute.call(ctx);
+  assert.ok(
+    !ctx.calls.some((call) => call.method === "POST" && call.url === "/executions/exec-1/stop"),
+  );
+  assert.equal(result[0][0].json.executionCancelled, true);
+});
+
+test("cancel reports a failed stop honestly after settlement", async () => {
+  const ctx = context(
+    { ...base, processingAction: "cancel_ack" },
+    { conflict: true, stopFails: true },
+  );
+
+  const result = await new TheMq().execute.call(ctx);
+
+  assert.equal(result[0][0].json.settled, "acked");
+  assert.equal(result[0][0].json.executionCancelled, false);
+});
+
+test("continueOnFail does not swallow cancellation errors", async () => {
+  const ctx = context(
+    { ...base, processingAction: "cancel_ack" },
+    { conflict: true, noHoldingExecution: true, continueOnFail: true },
+  );
+
+  const result = await new TheMq().execute.call(ctx);
+  assert.ok(result[0][0].json.error.includes("a running execution holding message"));
+});
+
+test("cancel options delete the message when the lease vanished first", async () => {
+  const ctx = context(
+    { ...base, processingAction: "cancel_ack" },
+    { conflict: true, settleConflict: true },
+  );
+
+  const result = await new TheMq().execute.call(ctx);
+
+  assert.equal(result[0][0].json.deleted, true);
+  assert.equal(result[0][0].json.settled, "acked");
+  assert.ok(
+    ctx.calls.some((call) => call.method === "DELETE" && call.url === "/queues/q/messages/msg"),
+  );
+  assert.equal(result[0][0].json.executionCancelled, true);
 });

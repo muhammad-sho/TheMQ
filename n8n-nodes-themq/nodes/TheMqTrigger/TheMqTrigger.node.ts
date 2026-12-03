@@ -514,6 +514,11 @@ export class TheMqTrigger implements INodeType {
         queue,
         messageId: message.id,
         consumerId: activeConsumerId,
+        // The trigger cannot read n8n's emitted execution id in-process;
+        // these fields let a Delete node find the holding execution via
+        // the n8n API instead of saving a fake execution id.
+        workflowId: this.getWorkflow().id ?? null,
+        triggerNode: this.getNode().name,
         data: message.data as IDataObject,
         deliveryCount: message.deliveryCount,
         redelivered: message.redelivered,

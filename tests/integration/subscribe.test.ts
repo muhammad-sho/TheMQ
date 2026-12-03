@@ -486,4 +486,106 @@ describe("persistent consumers (WebSocket subscribe)", () => {
     });
     await expect(closed).resolves.toMatchObject({ code: SUBSCRIBE_CLOSE_PROTOCOL_ERROR });
   });
+
+  it("reports the lease holder and signals a cancel on HTTP ack", async () => {
+    await declareQueue("cancel-ack");
+    const { ws, nextFrame } = openConsumer(base, "cancel-ack");
+    await waitOpen(ws);
+    ws.send(
+      JSON.stringify({
+        action: "hello",
+        consumerId: "c1",
+        prefetch: 5,
+        cancelExecution: true,
+      }),
+    );
+    await nextFrame();
+
+    const { id } = await publish("cancel-ack", { data: { v: 1 } });
+    await expect(nextFrame()).resolves.toMatchObject({ type: "message", id });
+
+    const held = (await (await fetch(`${base}/queues/cancel-ack/messages/${id}`)).json()) as Record<
+      string,
+      unknown
+    >;
+    expect(held).toMatchObject({
+      consumerId: "c1",
+      holder: { connected: true, cancelExecution: true },
+    });
+
+    const ack = await fetch(`${base}/queues/cancel-ack/messages/${id}/ack`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ cancelHolder: true }),
+    });
+    expect(ack.status).toBe(200);
+    expect(await ack.json()).toMatchObject({ acked: true, cancelSignaled: true });
+    await expect(nextFrame()).resolves.toMatchObject({ type: "cancel", id });
+    ws.close();
+  });
+
+  it("signals a cancel on HTTP requeue even when the message is redelivered", async () => {
+    await declareQueue("cancel-requeue");
+    const { ws, nextFrame } = openConsumer(base, "cancel-requeue");
+    await waitOpen(ws);
+    ws.send(
+      JSON.stringify({
+        action: "hello",
+        consumerId: "c1",
+        prefetch: 5,
+        cancelExecution: true,
+      }),
+    );
+    await nextFrame();
+
+    const { id } = await publish("cancel-requeue", { data: { v: 1 } });
+    await expect(nextFrame()).resolves.toMatchObject({ type: "message", id });
+
+    const requeue = await fetch(`${base}/queues/cancel-requeue/messages/${id}/requeue`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ cancelHolder: true }),
+    });
+    expect(requeue.status).toBe(200);
+    expect(await requeue.json()).toMatchObject({ requeued: true, cancelSignaled: true });
+
+    // Requeue wakes the same consumer, so a fresh delivery may arrive
+    // before the cancel control frame; scan past it.
+    let frame: ServerFrame | undefined;
+    for (let i = 0; i < 5; i += 1) {
+      frame = await nextFrame();
+      if (frame.type === "cancel") break;
+    }
+    expect(frame).toMatchObject({ type: "cancel", id });
+    ws.close();
+  });
+
+  it("does not signal a holder that did not advertise cancelExecution", async () => {
+    await declareQueue("no-cancel");
+    const { ws, nextFrame } = openConsumer(base, "no-cancel");
+    await waitOpen(ws);
+    ws.send(JSON.stringify({ action: "hello", consumerId: "c1", prefetch: 5 }));
+    await nextFrame();
+
+    const { id } = await publish("no-cancel", { data: { v: 1 } });
+    await expect(nextFrame()).resolves.toMatchObject({ type: "message", id });
+
+    const held = (await (await fetch(`${base}/queues/no-cancel/messages/${id}`)).json()) as Record<
+      string,
+      unknown
+    >;
+    expect(held).toMatchObject({
+      holder: { connected: true, cancelExecution: false },
+    });
+
+    const ack = await fetch(`${base}/queues/no-cancel/messages/${id}/ack`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ cancelHolder: true }),
+    });
+    expect(ack.status).toBe(200);
+    expect(await ack.json()).toMatchObject({ acked: true, cancelSignaled: false });
+    await expect(nextFrame(150)).rejects.toThrow("Timed out");
+    ws.close();
+  });
 });

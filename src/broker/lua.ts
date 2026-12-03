@@ -505,7 +505,7 @@ return out
  * Acknowledge one leased message (removes it permanently).
  * KEYS: meta, unacked, msg
  * ARGV: id, pendPrefix
- * Returns {'OK', deliveries} | {'NOT_FOUND'} | {'CONFLICT', state}.
+ * Returns {'OK', deliveries, owner} | {'NOT_FOUND'} | {'CONFLICT', state}.
  */
 export const ACK_SCRIPT = `
 if redis.call('EXISTS', KEYS[3]) == 0 then
@@ -523,7 +523,7 @@ if owner and owner ~= '' then
 end
 redis.call('DEL', KEYS[3])
 redis.call('HINCRBY', KEYS[1], 'acked', 1)
-return {'OK', deliveries or '0'}
+return {'OK', deliveries or '0', owner or ''}
 `;
 
 /**
@@ -534,8 +534,8 @@ return {'OK', deliveries or '0'}
  * KEYS: meta, ready, delayed, unacked, msg, dlqRegistry, dlqMeta, dlqReady
  * ARGV: id, now, pendPrefix, dataOrEmpty, availableAt, queue,
  *       maxAttempts, dlqQueue('' = disabled), dlqMsgPrefix
- * Returns {'OK', deliveries, next, availableAt} | {'DLQ', deliveries} |
- *         {'NOT_FOUND'} | {'CONFLICT', state}.
+ * Returns {'OK', deliveries, next, availableAt, owner} |
+ *         {'DLQ', deliveries, owner} | {'NOT_FOUND'} | {'CONFLICT', state}.
  */
 export const REQUEUE_SCRIPT = `${META_HELPERS}${DEAD_LETTER_HELPER}${WAITING_HELPERS}
 if redis.call('EXISTS', KEYS[5]) == 0 then
@@ -556,7 +556,7 @@ local dlqQueue = ARGV[8]
 if maxAttempts > 0 and deliveries >= maxAttempts and dlqQueue ~= '' then
   dead_letter(KEYS[5], ARGV[1], ARGV[6], KEYS[1], KEYS[6], KEYS[7], KEYS[8],
     dlqQueue, ARGV[9], ARGV[2])
-  return {'DLQ', deliveries}
+  return {'DLQ', deliveries, owner or ''}
 end
 if ARGV[4] ~= '' then
   redis.call('HSET', KEYS[5], 'data', ARGV[4])
@@ -565,7 +565,7 @@ local next = place_waiting(KEYS[2], KEYS[3], ARGV[1], ARGV[5], ARGV[2])
 redis.call('HSET', KEYS[5], 'state', next, 'consumer', '', 'visibleAt', 0,
   'availableAt', ARGV[5], 'updatedAt', ARGV[2], 'waitSince', 0)
 redis.call('HINCRBY', KEYS[1], 'requeued', 1)
-return {'OK', deliveries, next, ARGV[5]}
+return {'OK', deliveries, next, ARGV[5], owner or ''}
 `;
 
 /**

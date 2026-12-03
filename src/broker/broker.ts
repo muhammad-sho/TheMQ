@@ -133,6 +133,8 @@ export interface RequeuedMessage {
   state: MessageState;
   availableAt: number;
   deliveries: number;
+  /** Consumer that held the lease when it was settled (internal). */
+  holder: string | null;
 }
 
 type ScriptCaller = (...args: Array<string | number>) => Promise<unknown>;
@@ -777,7 +779,7 @@ export class BrokerService {
     return { consumerId, messages };
   }
 
-  async ack(queue: string, id: string): Promise<{ deliveries: number }> {
+  async ack(queue: string, id: string): Promise<{ deliveries: number; holder: string | null }> {
     const keys = queueKeys(this.options.prefix, queue);
     let reply: unknown;
     try {
@@ -791,11 +793,13 @@ export class BrokerService {
     } catch (err) {
       throw classifyBackendError(err, "acknowledge message");
     }
-    const deliveries = this.settledLease(reply, "ack", queue, id, "ack");
+    const parts = settleReply(reply, "ack", queue, id, "ack");
+    const deliveries = asNumber(parts[1], "ack");
+    const holder = asString(parts[2] ?? "", "ack");
     // The message left the queue: wake waiting consumers and any
     // consumers gated on this queue for the same id.
     this.notifyChanged(queue);
-    return { deliveries };
+    return { deliveries, holder: holder === "" ? null : holder };
   }
 
   async requeue(queue: string, id: string, opts: RequeueOptions = {}): Promise<RequeuedMessage> {
@@ -837,17 +841,6 @@ export class BrokerService {
     return settled;
   }
 
-  private settledLease(
-    reply: unknown,
-    script: string,
-    queue: string,
-    id: string,
-    verb: string,
-  ): number {
-    const parts = settleReply(reply, script, queue, id, verb);
-    return asNumber(parts[1], script);
-  }
-
   private settledRequeue(reply: unknown, queue: string, id: string): RequeuedMessage {
     const parts = asArray(reply, "requeue");
     if (asString(parts[0], "requeue") === "DLQ") {
@@ -860,6 +853,7 @@ export class BrokerService {
         state: "ready",
         availableAt: Date.now(),
         deliveries: asNumber(parts[1], "requeue"),
+        holder: asString(parts[2] ?? "", "requeue") || null,
       };
     }
     const settled = settleReply(reply, "requeue", queue, id, "requeue");
@@ -875,6 +869,7 @@ export class BrokerService {
       state,
       availableAt: asNumber(settled[3], "requeue"),
       deliveries: asNumber(settled[1], "requeue"),
+      holder: asString(settled[4] ?? "", "requeue") || null,
     };
   }
 

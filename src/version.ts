@@ -2,7 +2,7 @@
  * Server version advertised by `/capabilities` and the liveness probe.
  * Keep in sync with package.json when releasing.
  */
-export const SERVER_VERSION = "3.6.0";
+export const SERVER_VERSION = "3.7.0";
 
 /** Machine-readable feature set, so clients never have to sniff errors. */
 export const CAPABILITIES = {
@@ -22,6 +22,8 @@ export const CAPABILITIES = {
   messageTtl: true,
   /** Persistent push consumers over WebSocket. */
   websocketSubscribe: true,
+  /** Settling a held message can ask its consumer to cancel the workflow. */
+  holderCancellation: true,
 } as const;
 
 export type Capabilities = typeof CAPABILITIES;

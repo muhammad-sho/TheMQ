@@ -26,6 +26,11 @@ export interface SubscriberOptions {
   waitForQueuesTimeoutMs?: number | undefined;
   /** Called once per delivered message; throwing marks the subscriber broken. */
   send: (message: OutgoingMessage) => void;
+  /** Whether this consumer can stop the workflow processing a message. */
+  cancelExecution?: boolean | undefined;
+  /** Ask the consumer to cancel the workflow holding `messageId`. */
+  notifyCancel?:
+    ((messageId: string, deliveryCount: number, exceptExecutionId?: string) => void) | undefined;
 }
 
 export interface SubscriberHandle {
@@ -44,6 +49,9 @@ interface Subscriber extends SubscriberHandle {
   waitForQueues: WaitForQueuesEntry[];
   waitForQueuesTimeoutMs: number;
   send: (message: OutgoingMessage) => void;
+  cancelExecution: boolean;
+  notifyCancel?:
+    ((messageId: string, deliveryCount: number, exceptExecutionId?: string) => void) | undefined;
 }
 
 let nextToken = 1;
@@ -107,6 +115,8 @@ export class SubscriptionManager {
       waitForQueues: options.waitForQueues ?? [],
       waitForQueuesTimeoutMs: options.waitForQueuesTimeoutMs ?? 0,
       send: options.send,
+      cancelExecution: options.cancelExecution === true,
+      ...(options.notifyCancel !== undefined ? { notifyCancel: options.notifyCancel } : {}),
     };
     let byConsumer = this.subscribers.get(options.queue);
     if (!byConsumer) {
@@ -149,6 +159,55 @@ export class SubscriptionManager {
     const subscriber = this.subscribers.get(handle.queue)?.get(handle.consumerId);
     if (!subscriber || subscriber.token !== handle.token) return;
     await this.fillSubscriber(subscriber);
+  }
+
+  /**
+   * Report whether a connected consumer can cancel its workflow. The
+   * capability is declared in the hello frame; an absent/unknown
+   * consumer is simply not cancellable.
+   */
+  describeHolder(
+    queue: string,
+    consumerId: string | null,
+  ): { connected: boolean; cancelExecution: boolean } {
+    if (consumerId === null) return { connected: false, cancelExecution: false };
+    const subscriber = this.subscribers.get(queue)?.get(consumerId);
+    if (subscriber === undefined) return { connected: false, cancelExecution: false };
+    return { connected: true, cancelExecution: subscriber.cancelExecution };
+  }
+
+  /**
+   * Ask one connected consumer to cancel the workflow holding a message.
+   * Returns false when the consumer is gone or cannot handle control
+   * frames. The request is best-effort: a cancelled execution reports
+   * back through the n8n API, not this socket.
+   */
+  notifyCancel(
+    queue: string,
+    consumerId: string | null,
+    messageId: string,
+    deliveryCount: number,
+    exceptExecutionId?: string,
+  ): boolean {
+    if (consumerId === null) return false;
+    const subscriber = this.subscribers.get(queue)?.get(consumerId);
+    if (
+      subscriber === undefined ||
+      subscriber.cancelExecution !== true ||
+      subscriber.notifyCancel === undefined
+    ) {
+      return false;
+    }
+    try {
+      subscriber.notifyCancel(messageId, deliveryCount, exceptExecutionId);
+      return true;
+    } catch (err) {
+      this.logger?.warn(
+        { err, queue, consumer: consumerId, message: messageId, event: "cancel-notify-failed" },
+        "Could not notify the message holder to cancel its workflow",
+      );
+      return false;
+    }
   }
 
   /** Cancel every consumer (requeues their pending messages) and reset. */

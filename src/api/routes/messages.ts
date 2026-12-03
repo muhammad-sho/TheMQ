@@ -1,5 +1,6 @@
 import type { AppInstance, ApiServices } from "../server.js";
 import {
+  ackBodySchema,
   consumeSchema,
   publishMessageSchema,
   requeueBodySchema,
@@ -9,7 +10,7 @@ import { consumerParamsSchema, messageParamsSchema, queueParamsSchema } from "..
 import { parseWith } from "./helpers.js";
 
 export function registerMessageRoutes(app: AppInstance, services: ApiServices): void {
-  const { broker } = services;
+  const { broker, subscriptions } = services;
 
   app.post("/queues/:queue/messages", async (request, reply) => {
     const params = parseWith(queueParamsSchema, request.params, "path parameters");
@@ -40,23 +41,59 @@ export function registerMessageRoutes(app: AppInstance, services: ApiServices): 
 
   app.get("/queues/:queue/messages/:id", async (request) => {
     const params = parseWith(messageParamsSchema, request.params, "path parameters");
-    return broker.getMessage(params.queue, params.id);
+    const message = await broker.getMessage(params.queue, params.id);
+    // Additive holder view so a Delete node can check, before settling,
+    // whether the consumer holding the lease can cancel its workflow.
+    return {
+      ...message,
+      holder: subscriptions.describeHolder(params.queue, message.consumerId),
+    };
   });
 
   app.post("/queues/:queue/messages/:id/ack", async (request) => {
     const params = parseWith(messageParamsSchema, request.params, "path parameters");
-    const { deliveries } = await broker.ack(params.queue, params.id);
-    return { id: params.id, queue: params.queue, acked: true, deliveries };
+    const input = parseWith(ackBodySchema, request.body ?? {}, "request body");
+    const { deliveries, holder } = await broker.ack(params.queue, params.id);
+    const cancelSignaled =
+      input.cancelHolder === true
+        ? subscriptions.notifyCancel(
+            params.queue,
+            holder,
+            params.id,
+            deliveries,
+            input.exceptExecutionId,
+          )
+        : false;
+    return {
+      id: params.id,
+      queue: params.queue,
+      acked: true,
+      deliveries,
+      ...(input.cancelHolder === true ? { cancelSignaled } : {}),
+    };
   });
 
   app.post("/queues/:queue/messages/:id/requeue", async (request) => {
     const params = parseWith(messageParamsSchema, request.params, "path parameters");
     const input = parseWith(requeueBodySchema, request.body ?? {}, "request body");
-    const requeued = await broker.requeue(params.queue, params.id, {
+    const { holder, ...requeued } = await broker.requeue(params.queue, params.id, {
       ...(input.data !== undefined ? { data: input.data } : {}),
       ...(input.ttlMs !== undefined ? { ttlMs: input.ttlMs } : {}),
     });
-    return { ...requeued };
+    const cancelSignaled =
+      input.cancelHolder === true
+        ? subscriptions.notifyCancel(
+            params.queue,
+            holder,
+            params.id,
+            requeued.deliveries,
+            input.exceptExecutionId,
+          )
+        : false;
+    return {
+      ...requeued,
+      ...(input.cancelHolder === true ? { cancelSignaled } : {}),
+    };
   });
 
   app.delete("/queues/:queue/messages/:id", async (request, reply) => {

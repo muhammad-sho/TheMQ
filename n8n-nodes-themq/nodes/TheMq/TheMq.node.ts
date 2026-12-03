@@ -6,11 +6,7 @@ import type {
   INodeType,
   INodeTypeDescription,
 } from "n8n-workflow";
-import {
-  ManualExecutionCancelledError,
-  NodeConnectionTypes,
-  NodeOperationError,
-} from "n8n-workflow";
+import { NodeConnectionTypes, NodeOperationError } from "n8n-workflow";
 import { apiCodeOf, describeApiError, errorMessage } from "../shared/errors.js";
 import {
   messageActionPath,
@@ -21,6 +17,128 @@ import {
 } from "../shared/http.js";
 import { buildPublishBody, buildRequeueBody, type PublishOptions } from "../shared/messages.js";
 import { boolParam, numParam, strParam, toDataObject } from "../shared/params.js";
+
+interface N8nApiCredentials {
+  baseUrl?: string;
+  apiKey?: string;
+}
+
+/** Normalize the n8n API credential URL so it always ends at /api/v1. */
+function n8nApiBaseUrl(raw: string | undefined): string {
+  const trimmed = (raw ?? "").trim().replace(/\/+$/, "");
+  if (trimmed === "") return "";
+  return /\/api\/v1$/.test(trimmed) ? trimmed : `${trimmed}/api/v1`;
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
+}
+
+/** Scan one execution for `messageId` anywhere in its run data. */
+function executionHasMessage(execution: unknown, messageId: string): boolean {
+  const runData = asRecord(asRecord(asRecord(execution).data).resultData).runData;
+  const runs = asRecord(runData);
+  for (const key of Object.keys(runs)) {
+    const nodeRuns = runs[key];
+    if (!Array.isArray(nodeRuns)) continue;
+    for (const run of nodeRuns) {
+      const main = asRecord(asRecord(run).data).main;
+      if (!Array.isArray(main)) continue;
+      for (const branch of main) {
+        if (!Array.isArray(branch)) continue;
+        for (const item of branch) {
+          const json = asRecord(asRecord(item).json);
+          if (json["messageId"] === messageId) return true;
+          // Trigger outputs sometimes nest id under `id`.
+          if (json["id"] === messageId && json["queue"] !== undefined) return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+async function listExecutions(
+  context: IExecuteFunctions,
+  baseURL: string,
+  query: Record<string, unknown>,
+  reveal: boolean,
+): Promise<unknown> {
+  return context.helpers.requestWithAuthentication.call(context, "n8nApi", {
+    method: "GET",
+    baseURL,
+    url: "/executions",
+    qs: {
+      ...query,
+      includeData: "true",
+      ignoreDataSizeLimit: "true",
+      ...(reveal ? { redactExecutionData: "false" } : {}),
+    },
+    json: true,
+  });
+}
+
+/** Find the running execution whose trigger output carries `messageId`. */
+async function findExecutionForMessage(
+  context: IExecuteFunctions,
+  baseURL: string,
+  messageId: string,
+  selfExecutionId: string | undefined,
+): Promise<string | undefined> {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    for (const status of ["running", "waiting"]) {
+      let cursor = "";
+      for (let page = 0; page < 5; page += 1) {
+        const query = { status, limit: 100, ...(cursor === "" ? {} : { cursor }) };
+        let response: unknown;
+        try {
+          response = await listExecutions(context, baseURL, query, true);
+        } catch {
+          response = await listExecutions(context, baseURL, query, false);
+        }
+        const body = asRecord(response);
+        const items = Array.isArray(body["data"]) ? body["data"] : [];
+        for (const execution of items) {
+          const record = asRecord(execution);
+          const rawId = record["id"];
+          const id =
+            typeof rawId === "string" || typeof rawId === "number" ? String(rawId) : undefined;
+          if (id === undefined) continue;
+          if (id === selfExecutionId) continue; // never cancel THIS execution
+          if (executionHasMessage(execution, messageId)) return id;
+        }
+        const next = body["nextCursor"];
+        cursor = typeof next === "string" ? next : "";
+        if (cursor === "") break;
+      }
+    }
+    if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+  return undefined;
+}
+
+/** Stop one execution; honest false on any failure. */
+async function stopExecution(
+  context: IExecuteFunctions,
+  baseURL: string,
+  executionId: string,
+): Promise<boolean> {
+  try {
+    await context.helpers.requestWithAuthentication.call(context, "n8nApi", {
+      method: "POST",
+      baseURL,
+      url: `/executions/${encodeURIComponent(executionId)}/stop`,
+      json: true,
+    });
+    return true;
+  } catch (error) {
+    // Settlement already happened; report cancellation honestly.
+    context.logger.warn(
+      `TheMQ cancel: stopping execution "${executionId}" failed: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return false;
+  }
+}
 
 export class TheMq implements INodeType {
   description: INodeTypeDescription = {
@@ -40,6 +158,12 @@ export class TheMq implements INodeType {
       {
         name: "theMqApi",
         required: true,
+      },
+      {
+        // Optional: needed only for Cancel Workflow options. Stops the
+        // execution holding the message through the n8n public API.
+        name: "n8nApi",
+        required: false,
       },
     ],
     properties: [
@@ -185,19 +309,19 @@ export class TheMq implements INodeType {
             name: "Cancel Workflow and Acknowledge",
             value: "cancel_ack",
             description:
-              "Acknowledge the processing message and stop this workflow execution; the message is not requeued.",
+              "Acknowledge the processing message. Cancels the workflow holding the message, not the workflow running this Delete node.",
             action: "Cancel and acknowledge",
           },
           {
             name: "Cancel Workflow and Requeue",
             value: "cancel_requeue",
             description:
-              "Put the processing message back on the queue and stop this workflow execution.",
+              "Put the processing message back on the queue. Cancels the workflow holding the message, not the workflow running this Delete node.",
             action: "Cancel and requeue",
           },
         ],
         description:
-          "What to do when the message is leased to a consumer. Cancel options stop the current n8n execution and all downstream nodes.",
+          "What to do when the message is leased to a consumer. Cancel options settle the message; they must not cancel the workflow running this Delete node.",
       },
       {
         displayName: "Options",
@@ -379,27 +503,108 @@ export class TheMq implements INodeType {
               continue;
             }
 
-            if (processingAction === "cancel_ack") {
-              await request.call(
+            const selfExecutionId = this.getExecutionId();
+            // Cancel options stop the workflow that HOLDS this message,
+            // never the workflow running this Delete node. The Delete node
+            // does everything; the trigger stays simple. n8n cannot cancel
+            // another execution in-process, so use the n8n public API with
+            // an n8n API credential on THIS node.
+            let holderExecutionId: string | undefined;
+            if (processingAction === "cancel_ack" || processingAction === "cancel_requeue") {
+              const n8nApiCredentials = (await this.getCredentials("n8nApi").catch(
+                () => undefined,
+              )) as N8nApiCredentials | undefined;
+              const n8nApiBase = n8nApiBaseUrl(n8nApiCredentials?.baseUrl);
+              if (n8nApiBase === "" || (n8nApiCredentials?.apiKey ?? "").trim() === "") {
+                throw new NodeOperationError(
+                  this.getNode(),
+                  "Cancel Workflow options require an n8n API credential on this Delete node " +
+                    "(n8n API key + Base URL ending in /api/v1, execution read + stop scopes).",
+                  { itemIndex: i },
+                );
+              }
+
+              // Find the holding execution BEFORE settling. n8n does not
+              // expose the emitted execution id to the trigger in-process.
+              holderExecutionId = await findExecutionForMessage(
                 this,
-                "POST",
-                messageActionPath(queue, messageId, "ack"),
-                undefined,
-                { ...requestContext, operation: "ack" },
+                n8nApiBase,
+                messageId,
+                selfExecutionId,
               );
-            } else {
-              await request.call(
-                this,
-                "POST",
-                messageActionPath(queue, messageId, "requeue"),
-                {},
-                { ...requestContext, operation: "requeue" },
-              );
+              if (holderExecutionId === undefined) {
+                throw new NodeOperationError(
+                  this.getNode(),
+                  `Cancel Workflow needs a running execution holding message "${messageId}", ` +
+                    "but none was found through the n8n API. Use Skip, or enable n8n execution data.",
+                  { itemIndex: i },
+                );
+              }
+
+              // Settle the message; never cancel this workflow.
+              let settledOutcome: string | null =
+                processingAction === "cancel_ack" ? "acked" : "requeued";
+              try {
+                if (processingAction === "cancel_ack") {
+                  await request.call(
+                    this,
+                    "POST",
+                    messageActionPath(queue, messageId, "ack"),
+                    {},
+                    { ...requestContext, operation: "ack" },
+                  );
+                } else {
+                  await request.call(
+                    this,
+                    "POST",
+                    messageActionPath(queue, messageId, "requeue"),
+                    {},
+                    { ...requestContext, operation: "requeue" },
+                  );
+                }
+              } catch (settleError) {
+                const settleCode = apiCodeOf(settleError);
+                if (settleCode === "NOT_FOUND") {
+                  if (notExistAction === "error") throw settleError;
+                  settledOutcome = null; // already gone; nothing to settle
+                } else if (settleCode === "CONFLICT") {
+                  // The holder vanished; message is waiting again. Delete it.
+                  await request
+                    .call(this, "DELETE", messagePath(queue, messageId), undefined, {
+                      ...requestContext,
+                      operation: "delete",
+                    })
+                    .catch((err: unknown) => {
+                      if (apiCodeOf(err) !== "NOT_FOUND") throw err;
+                    });
+                } else {
+                  throw settleError;
+                }
+              }
+
+              // Stop the holding execution; honestly report the outcome.
+              const cancelled = await stopExecution(this, n8nApiBase, holderExecutionId);
+              returnData.push({
+                json: {
+                  queue,
+                  messageId,
+                  deleted: true,
+                  settled: settledOutcome,
+                  currentWorkflowCancelled: false,
+                  holderExecutionId,
+                  executionCancelled: cancelled,
+                },
+                pairedItem: { item: i },
+              });
+              continue;
             }
 
-            // Stop this execution and every downstream node. The message is
-            // already settled above, so no further TheMQ call is needed.
-            throw new ManualExecutionCancelledError(this.getExecutionId() ?? "unknown");
+            // Unknown processing action: nothing was settled. Fail loudly.
+            throw new NodeOperationError(
+              this.getNode(),
+              `Unknown If the Message Is Processing action "${processingAction}".`,
+              { itemIndex: i },
+            );
           }
         } else {
           throw new NodeOperationError(this.getNode(), `Unknown operation "${operation}".`, {
@@ -407,9 +612,6 @@ export class TheMq implements INodeType {
           });
         }
       } catch (error) {
-        // Cancellation must always stop the execution, even when the node is
-        // configured to continue on failure.
-        if (error instanceof ManualExecutionCancelledError) throw error;
         if (this.continueOnFail()) {
           returnData.push({
             json: { error: errorMessage(error) },
