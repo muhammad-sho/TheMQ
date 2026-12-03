@@ -49,8 +49,10 @@ messages with these fields:
 - `deliveryCount` — how many times the message was delivered;
   `redelivered` (`true` when delivered before) appears on consume output.
 - `consumerId` — current holder, `null` unless `unacked`.
+- `executionId` — n8n execution id saved for this held lease, when saved.
 - `holder` — on `GET /queues/{queue}/messages/{id}` only:
-  `{"connected", "cancelExecution"}` for the current lease holder.
+  `{"connected", "cancelExecution", "executionId"}` for the current lease
+  holder.
 
 ## Errors
 
@@ -323,6 +325,17 @@ Lifecycle:
 
 Flow control is server-side: the broker leases at most `prefetch`
 messages per consumer through the same atomic path as HTTP consume.
+
+### Save execution id
+
+```bash
+curl -s -X POST localhost:3000/queues/orders/messages/msg_123/execution \
+  -H "content-type: application/json" -d '{"executionId":"123"}'
+```
+
+Only a `unacked` message accepts this. It stores `executionId` on the held
+lease (`holder.executionId`), cleared on requeue/redelivery. The n8n trigger
+calls it automatically once it knows its execution id.
 
 ## Acknowledge / requeue
 

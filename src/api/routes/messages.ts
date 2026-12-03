@@ -8,6 +8,7 @@ import {
 } from "../schemas/messages.js";
 import { consumerParamsSchema, messageParamsSchema, queueParamsSchema } from "../schemas/common.js";
 import { parseWith } from "./helpers.js";
+import { z } from "zod";
 
 export function registerMessageRoutes(app: AppInstance, services: ApiServices): void {
   const { broker, subscriptions } = services;
@@ -46,7 +47,11 @@ export function registerMessageRoutes(app: AppInstance, services: ApiServices): 
     // whether the consumer holding the lease can cancel its workflow.
     return {
       ...message,
-      holder: subscriptions.describeHolder(params.queue, message.consumerId),
+      holder: subscriptions.describeHolder(
+        params.queue,
+        message.consumerId,
+        message.executionId ?? null,
+      ),
     };
   });
 
@@ -94,6 +99,17 @@ export function registerMessageRoutes(app: AppInstance, services: ApiServices): 
       ...requeued,
       ...(input.cancelHolder === true ? { cancelSignaled } : {}),
     };
+  });
+
+  app.post("/queues/:queue/messages/:id/execution", async (request) => {
+    const params = parseWith(messageParamsSchema, request.params, "path parameters");
+    const input = parseWith(
+      z.object({ executionId: z.string().min(1).max(200) }).strict(),
+      request.body ?? {},
+      "request body",
+    );
+    await broker.setExecutionId(params.queue, params.id, input.executionId);
+    return { id: params.id, queue: params.queue, executionId: input.executionId };
   });
 
   app.delete("/queues/:queue/messages/:id", async (request, reply) => {

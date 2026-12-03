@@ -195,7 +195,7 @@ local function reclaim_expired(meta, ready, unacked, msgPrefix, pendPrefix, now,
         dead = dead + 1
       else
         redis.call('HSET', m, 'state', 'ready', 'consumer', '', 'visibleAt', 0,
-          'updatedAt', now, 'waitSince', 0)
+          'updatedAt', now, 'waitSince', 0, 'executionId', '')
         redis.call('RPUSH', ready, id)
         reclaimed = reclaimed + 1
       end
@@ -484,7 +484,7 @@ for i = 1, allowed do
     end
     local deliveries = redis.call('HINCRBY', m, 'deliveries', 1)
     redis.call('HSET', m, 'state', 'unacked', 'consumer', ARGV[2],
-      'visibleAt', visibleAt, 'updatedAt', now)
+      'visibleAt', visibleAt, 'updatedAt', now, 'executionId', '')
     redis.call('ZADD', KEYS[5], deadline, id)
     redis.call('SADD', KEYS[7], id)
     delivered = delivered + 1
@@ -563,7 +563,7 @@ if ARGV[4] ~= '' then
 end
 local next = place_waiting(KEYS[2], KEYS[3], ARGV[1], ARGV[5], ARGV[2])
 redis.call('HSET', KEYS[5], 'state', next, 'consumer', '', 'visibleAt', 0,
-  'availableAt', ARGV[5], 'updatedAt', ARGV[2], 'waitSince', 0)
+  'availableAt', ARGV[5], 'updatedAt', ARGV[2], 'waitSince', 0, 'executionId', '')
 redis.call('HINCRBY', KEYS[1], 'requeued', 1)
 return {'OK', deliveries, next, ARGV[5], owner or ''}
 `;
@@ -641,7 +641,7 @@ for _, id in ipairs(res[2]) do
   local m = ARGV[3] .. id
   if redis.call('EXISTS', m) == 1 and redis.call('HGET', m, 'state') == 'unacked' then
     redis.call('HSET', m, 'state', 'ready', 'consumer', '', 'visibleAt', 0,
-      'updatedAt', ARGV[2], 'waitSince', 0)
+      'updatedAt', ARGV[2], 'waitSince', 0, 'executionId', '')
     redis.call('RPUSH', KEYS[2], id)
     requeued = requeued + 1
   end
@@ -679,7 +679,7 @@ for i = 1, #res[2], 2 do
   if redis.call('EXISTS', m) == 1 and redis.call('HGET', m, 'state') == 'unacked' then
     local owner = redis.call('HGET', m, 'consumer')
     redis.call('HSET', m, 'state', 'ready', 'consumer', '', 'visibleAt', 0,
-      'updatedAt', ARGV[2], 'waitSince', 0)
+      'updatedAt', ARGV[2], 'waitSince', 0, 'executionId', '')
     redis.call('RPUSH', KEYS[3], id)
     requeued = requeued + 1
     if owner and owner ~= '' then
@@ -733,4 +733,24 @@ return {'OK',
   redis.call('ZCARD', KEYS[5]),
   redis.call('HLEN', KEYS[6]),
   redis.call('HGETALL', KEYS[2])}
+`;
+
+/**
+ * Record which n8n execution is processing a held message. Consumers
+ * call this once they know their execution id; community nodes cannot
+ * read the emitted id from inside `emit`, but `execute` can.
+ * KEYS: msg
+ * ARGV: executionId
+ * Returns {'OK'} | {'NOT_FOUND'} | {'CONFLICT', state}.
+ */
+export const SET_EXECUTION_SCRIPT = `
+if redis.call('EXISTS', KEYS[1]) == 0 then
+  return {'NOT_FOUND'}
+end
+local state = redis.call('HGET', KEYS[1], 'state')
+if state ~= 'unacked' then
+  return {'CONFLICT', state or ''}
+end
+redis.call('HSET', KEYS[1], 'executionId', ARGV[1])
+return {'OK'}
 `;

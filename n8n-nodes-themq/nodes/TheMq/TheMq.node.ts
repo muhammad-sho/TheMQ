@@ -554,11 +554,33 @@ export class TheMq implements INodeType {
                 );
               }
 
-              // Find the holding execution BEFORE settling. n8n does not
-              // expose the emitted execution id to the trigger in-process.
-              if (explicitHolderExecutionId !== "" && explicitHolderExecutionId !== selfExecutionId) {
+              // Find the holding execution BEFORE settling. Prefer an
+              // explicit id, then the id the trigger saved in TheMQ
+              // (real execution id inside `execute`), then scan n8n.
+              let savedExecutionId = "";
+              try {
+                const current = await request.call(
+                  this,
+                  "GET",
+                  messagePath(queue, messageId),
+                  undefined,
+                  { ...requestContext, operation: "get" },
+                );
+                const holder = asRecord(current["holder"]);
+                savedExecutionId =
+                  typeof holder["executionId"] === "string" ? holder["executionId"] : "";
+              } catch (err) {
+                if (apiCodeOf(err) !== "NOT_FOUND") throw err;
+              }
+
+              if (
+                explicitHolderExecutionId !== "" &&
+                explicitHolderExecutionId !== selfExecutionId
+              ) {
                 // Explicit id (e.g. passed from the holding execution).
                 holderExecutionId = explicitHolderExecutionId;
+              } else if (savedExecutionId !== "" && savedExecutionId !== selfExecutionId) {
+                holderExecutionId = savedExecutionId;
               } else {
                 holderExecutionId = await findExecutionForMessage(
                   this,

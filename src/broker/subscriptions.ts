@@ -169,11 +169,20 @@ export class SubscriptionManager {
   describeHolder(
     queue: string,
     consumerId: string | null,
-  ): { connected: boolean; cancelExecution: boolean } {
-    if (consumerId === null) return { connected: false, cancelExecution: false };
+    executionId?: string | null,
+  ): { connected: boolean; cancelExecution: boolean; executionId: string | null } {
+    if (consumerId === null) {
+      return { connected: false, cancelExecution: false, executionId: null };
+    }
     const subscriber = this.subscribers.get(queue)?.get(consumerId);
-    if (subscriber === undefined) return { connected: false, cancelExecution: false };
-    return { connected: true, cancelExecution: subscriber.cancelExecution };
+    if (subscriber === undefined) {
+      return { connected: false, cancelExecution: false, executionId: null };
+    }
+    return {
+      connected: true,
+      cancelExecution: subscriber.cancelExecution,
+      executionId: executionId ?? null,
+    };
   }
 
   /**

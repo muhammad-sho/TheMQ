@@ -29,6 +29,8 @@ export interface BrokerMessage {
   visibleAt: number;
   createdAt: number;
   updatedAt: number;
+  /** n8n execution id processing this lease, when the consumer saved it. */
+  executionId?: string | null;
 }
 
 export interface ConsumedMessage {

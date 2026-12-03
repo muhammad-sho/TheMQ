@@ -2,6 +2,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import WebSocket from "ws";
 import type {
   IDataObject,
+  IExecuteFunctions,
   IExecuteResponsePromiseData,
   INodeExecutionData,
   INodeType,
@@ -24,7 +25,7 @@ import {
   parseFrame,
   type DeliveredMessage,
 } from "../shared/frames.js";
-import { normalizeBaseUrl } from "../shared/http.js";
+import { messagePath, normalizeBaseUrl } from "../shared/http.js";
 import { parseQueueNames } from "../shared/queues.js";
 
 type AcknowledgeMode =
@@ -85,6 +86,10 @@ function describeConnectionError(error: unknown, queue: string, baseUrl: string)
     `TheMQ is not reachable at ${baseUrl} for queue "${queue}": ${message} ` +
     "Check that TheMQ is running and the Base URL in your credential is correct."
   );
+}
+
+function asJson(value: unknown): Record<string, unknown> {
+  return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
 }
 
 export class TheMqTrigger implements INodeType {
@@ -773,5 +778,53 @@ export class TheMqTrigger implements INodeType {
     return {
       closeFunction,
     };
+  }
+
+  /**
+   * Runs as a normal node inside the emitted execution. n8n does not
+   * expose the emitted execution id to `trigger()`, but here
+   * `getExecutionId()` is the real id. Pass it through as `executionId`
+   * and save it back to TheMQ for this held message so a Delete node can
+   * stop this execution without scanning n8n.
+   */
+  async execute(this: IExecuteFunctions): Promise<INodeExecutionData[][]> {
+    const items = this.getInputData();
+    const executionId = this.getExecutionId();
+    const workflowId = this.getWorkflow().id ?? null;
+    const triggerNode = this.getNode().name;
+    const baseUrl = normalizeBaseUrl(
+      ((await this.getCredentials("theMqApi").catch(() => ({}))) as { baseUrl?: string }).baseUrl ??
+        "",
+    );
+
+    const output: INodeExecutionData[] = [];
+    for (const item of items) {
+      const json = asJson(item.json);
+      const queue = typeof json["queue"] === "string" ? json["queue"] : undefined;
+      const messageId = typeof json["messageId"] === "string" ? json["messageId"] : undefined;
+      const enriched: INodeExecutionData = {
+        ...item,
+        json: { ...json, executionId, workflowId, triggerNode },
+      };
+      output.push(enriched);
+      if (
+        queue !== undefined &&
+        messageId !== undefined &&
+        executionId !== undefined &&
+        executionId !== ""
+      ) {
+        // Best-effort; cancellation can still fall back to scanning.
+        await this.helpers.requestWithAuthentication
+          .call(this, "theMqApi", {
+            method: "POST",
+            baseURL: baseUrl,
+            url: `${messagePath(queue, messageId)}/execution`,
+            body: { executionId },
+            json: true,
+          })
+          .catch(() => undefined);
+      }
+    }
+    return [output];
   }
 }

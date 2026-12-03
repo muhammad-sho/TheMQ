@@ -12,6 +12,7 @@ import {
   PUBLISH_SCRIPT,
   RECOVER_ORPHANS_SCRIPT,
   REQUEUE_SCRIPT,
+  SET_EXECUTION_SCRIPT,
   SET_TTL_SCRIPT,
   STATS_SCRIPT,
   SWEEP_SCRIPT,
@@ -299,6 +300,10 @@ function parseMessageHash(record: Record<string, string>, queue: string): Broker
     visibleAt: numberField(record, "visibleAt", "message"),
     createdAt: numberField(record, "createdAt", "message"),
     updatedAt: numberField(record, "updatedAt", "message"),
+    executionId:
+      record["executionId"] === undefined || record["executionId"] === ""
+        ? null
+        : record["executionId"],
   };
 }
 
@@ -327,6 +332,7 @@ export class BrokerService {
     this.register("themqAck", ACK_SCRIPT, 3);
     this.register("themqRequeue", REQUEUE_SCRIPT, 8);
     this.register("themqDeleteMessage", DELETE_MESSAGE_SCRIPT, 4);
+    this.register("themqSetExecutionId", SET_EXECUTION_SCRIPT, 1);
     this.register("themqSetTtl", SET_TTL_SCRIPT, 4);
     this.register("themqCancelConsumer", CANCEL_CONSUMER_SCRIPT, 5);
     this.register("themqRecoverOrphans", RECOVER_ORPHANS_SCRIPT, 5);
@@ -871,6 +877,26 @@ export class BrokerService {
       deliveries: asNumber(settled[1], "requeue"),
       holder: asString(settled[4] ?? "", "requeue") || null,
     };
+  }
+
+  /** Record the n8n execution id processing a held message. */
+  async setExecutionId(queue: string, id: string, executionId: string): Promise<void> {
+    const keys = queueKeys(this.options.prefix, queue);
+    let reply: unknown;
+    try {
+      reply = await this.call("themqSetExecutionId", [messageKey(keys, id), executionId]);
+    } catch (err) {
+      throw classifyBackendError(err, "record execution id");
+    }
+    const parts = asArray(reply, "setExecutionId");
+    if (asString(parts[0], "setExecutionId") === "NOT_FOUND") {
+      throw ApiError.notFound("message", id, queue);
+    }
+    if (asString(parts[0], "setExecutionId") !== "OK") {
+      throw new ApiError("CONFLICT", `Message '${id}' is not unacked.`, {
+        resource: { type: "message", id, queue },
+      });
+    }
   }
 
   async deleteMessage(queue: string, id: string): Promise<{ state: MessageState }> {

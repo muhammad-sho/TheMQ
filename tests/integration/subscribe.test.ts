@@ -588,4 +588,32 @@ describe("persistent consumers (WebSocket subscribe)", () => {
     await expect(nextFrame(150)).rejects.toThrow("Timed out");
     ws.close();
   });
+
+  it("stores the execution id on the held message and reports it to holders", async () => {
+    await declareQueue("execid");
+    const { ws, nextFrame } = openConsumer(base, "execid");
+    await waitOpen(ws);
+    ws.send(JSON.stringify({ action: "hello", consumerId: "c1", prefetch: 5 }));
+    await nextFrame();
+
+    const { id } = await publish("execid", { data: { v: 1 } });
+    await expect(nextFrame()).resolves.toMatchObject({ type: "message", id });
+
+    const saved = await fetch(`${base}/queues/execid/messages/${id}/execution`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ executionId: "exec-123" }),
+    });
+    expect(saved.status).toBe(200);
+
+    const held = (await (await fetch(`${base}/queues/execid/messages/${id}`)).json()) as Record<
+      string,
+      unknown
+    >;
+    expect(held).toMatchObject({ holder: { executionId: "exec-123" } });
+
+    ws.send(JSON.stringify({ action: "ack", id }));
+    await expect(nextFrame()).resolves.toMatchObject({ type: "acked", id });
+    ws.close();
+  });
 });

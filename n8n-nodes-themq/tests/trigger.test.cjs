@@ -245,3 +245,42 @@ test("rejects a self dependency in Wait for Queues", async () => {
   const ctx = context("http://127.0.0.1:1", { waitForQueues: "q" }, [], "production");
   await assert.rejects(trigger.trigger.call(ctx), /cannot include "q"/);
 });
+
+test("execute runs inside the workflow, exposes executionId, and saves it to TheMQ", async () => {
+  const trigger = new TheMqTrigger();
+  const calls = [];
+  const ctx = {
+    getInputData: () => [{ json: { queue: "q", messageId: "m1", data: {} } }],
+    getExecutionId: () => "exec-123",
+    getWorkflow: () => ({ id: "wf1" }),
+    getNode: () => ({
+      name: "TheMQ Trigger",
+      type: "theMqTrigger",
+      typeVersion: 1,
+      position: [0, 0],
+      parameters: {},
+    }),
+    getCredentials: async () => ({ baseUrl: "http://themq.local", apiToken: "0123456789abcdef" }),
+    logger: { error: () => {}, warn: () => {} },
+    helpers: {
+      requestWithAuthentication: {
+        call: async (_thisArg, credential, request) => {
+          calls.push({ credential, request });
+          return {};
+        },
+      },
+    },
+  };
+
+  const result = await trigger.execute.call(ctx);
+
+  assert.equal(result[0][0].json.executionId, "exec-123");
+  assert.equal(result[0][0].json.workflowId, "wf1");
+  assert.equal(result[0][0].json.triggerNode, "TheMQ Trigger");
+  const save = calls.find(
+    (call) =>
+      call.credential === "theMqApi" && call.request.url === "/queues/q/messages/m1/execution",
+  );
+  assert.ok(save, "execution id saved to TheMQ");
+  assert.equal(save.request.body.executionId, "exec-123");
+});

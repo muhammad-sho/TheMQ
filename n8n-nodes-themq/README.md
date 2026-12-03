@@ -267,26 +267,27 @@ immediately. Empty options requeue with the original details.
 `{"skipped": true, "state": "not_exist"}` instead of failing with a 404. Choose
 **Error** to keep the old NOT_FOUND behavior.
 
-**How cancellation reaches the other workflow.** The trigger stays simple; the
-**Delete node does everything**. The trigger only holds the message and exposes
-its `queue`, `messageId`, `consumerId`, `workflowId`, `triggerNode`, and
-`deliveryCount`. But n8n does **not** expose the emitted execution id to a
-trigger in-process, so Delete cannot read a saved `executionId` from TheMQ.
+**How cancellation reaches the other workflow.** The **Delete node does
+everything**. The trigger is a normal n8n node too:
 
-1. On **this Delete node**, add an **n8n API** credential (API key with
-   execution **read** + **stop** scopes plus Base URL ending in `/api/v1`).
-   No n8n API credential is needed on the trigger. This is required only for
-   the Cancel Workflow options.
-2. Delete finds the running/waiting execution whose trigger output carries
-   that `messageId` (and never selects the Delete execution itself).
-3. Delete settles the message (ack or requeue) **without cancelling itself**.
-4. Delete calls `POST /api/v1/executions/{holderExecutionId}/stop`.
+- n8n calls its `execute` inside the holding execution. There, `$execution.id`
+  / `this.getExecutionId()` is the **real execution id**.
+- The trigger passes `executionId` through in its output and saves it back to
+  TheMQ on the held message (`POST /queues/{q}/messages/{id}/execution`).
+- Delete reads `holder.executionId`; **no n8n execution scan is needed**. It
+  still accepts an explicit **Holder Execution ID**, then falls back to
+  scanning n8n for `messageId`.
 
-The node outputs `holderExecutionId`, `executionCancelled`, and
-`currentWorkflowCancelled: false`. `executionCancelled` means n8n accepted the
-stop request, not a guaranteed rollback; it reports `false` if stopping fails.
-If no holding execution is found before settling, Delete refuses instead of
-silently dropping the message.
+1. On **this Delete node**, add an **n8n API** credential (API key +
+   Base URL ending in `/api/v1`; `execution:stop`, plus `execution:read` /
+   `execution:reveal` only if using the scan fallback). No n8n API credential
+   is needed on the trigger.
+2. Delete settles the message (ack or requeue) **without cancelling itself**.
+3. Delete calls `POST /api/v1/executions/{holderExecutionId}/stop`.
+
+Outputs `holderExecutionId`, `executionCancelled`, `currentWorkflowCancelled:
+false`. `executionCancelled` means n8n accepted stop, not a guaranteed
+rollback. No holding execution → refuse before settling.
 
 ## Examples
 
