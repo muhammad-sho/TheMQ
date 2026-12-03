@@ -274,9 +274,9 @@ everything**. The trigger is a normal n8n node too:
   / `this.getExecutionId()` is the **real execution id**.
 - The trigger passes `executionId` through in its output and saves it back to
   TheMQ on the held message (`POST /queues/{q}/messages/{id}/execution`).
-- Delete reads `holder.executionId`; **no n8n execution scan is needed**. It
-  still accepts an explicit **Holder Execution ID**, then falls back to
-  scanning n8n for `messageId`.
+- Delete reads `holder.executionId`; **no n8n execution scan is needed**. The
+  trigger owns saving it; Delete falls back to scanning n8n for `messageId`
+  only if nothing was saved.
 
 1. On **this Delete node**, add an **n8n API** credential (API key +
    Base URL ending in `/api/v1`; `execution:stop`, plus `execution:read` /

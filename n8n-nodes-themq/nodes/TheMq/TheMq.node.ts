@@ -339,17 +339,6 @@ export class TheMq implements INodeType {
           "What to do when the message is leased to a consumer. Cancel options settle the message; they must not cancel the workflow running this Delete node.",
       },
       {
-        displayName: "Holder Execution ID",
-        name: "holderExecutionId",
-        type: "string",
-        default: "",
-        displayOptions: {
-          show: { operation: ["delete"], processingAction: ["cancel_ack", "cancel_requeue"] },
-        },
-        description:
-          "Optional explicit n8n execution id to stop (`{{ $execution.id }}` from the holding execution). If empty, scan n8n executions for the message id.",
-      },
-      {
         displayName: "Options",
         name: "options",
         type: "collection",
@@ -482,10 +471,6 @@ export class TheMq implements INodeType {
             this.getNodeParameter("processingAction", i, "skip"),
             "skip",
           );
-          const explicitHolderExecutionId = strParam(
-            this.getNodeParameter("holderExecutionId", i, ""),
-            "",
-          );
           const requestContext = { itemIndex: i, operation, queue, messageId };
           try {
             await request.call(
@@ -554,9 +539,9 @@ export class TheMq implements INodeType {
                 );
               }
 
-              // Find the holding execution BEFORE settling. Prefer an
-              // explicit id, then the id the trigger saved in TheMQ
-              // (real execution id inside `execute`), then scan n8n.
+              // Find the holding execution BEFORE settling. Prefer the
+              // id the trigger saved in TheMQ (real execution id inside
+              // `execute`), then fall back to scanning n8n.
               let savedExecutionId = "";
               try {
                 const current = await request.call(
@@ -573,13 +558,7 @@ export class TheMq implements INodeType {
                 if (apiCodeOf(err) !== "NOT_FOUND") throw err;
               }
 
-              if (
-                explicitHolderExecutionId !== "" &&
-                explicitHolderExecutionId !== selfExecutionId
-              ) {
-                // Explicit id (e.g. passed from the holding execution).
-                holderExecutionId = explicitHolderExecutionId;
-              } else if (savedExecutionId !== "" && savedExecutionId !== selfExecutionId) {
+              if (savedExecutionId !== "" && savedExecutionId !== selfExecutionId) {
                 holderExecutionId = savedExecutionId;
               } else {
                 holderExecutionId = await findExecutionForMessage(
