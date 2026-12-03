@@ -75,7 +75,7 @@ so clients can detect support instead of probing errors:
 ```json
 {
   "service": "themq",
-  "version": "3.5.0",
+  "version": "3.6.0",
   "capabilities": {
     "waitForQueues": true,
     "waitForQueuesTimeout": true,

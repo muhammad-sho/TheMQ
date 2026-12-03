@@ -104,7 +104,11 @@ function context(baseUrl, options, emitted, mode = "manual") {
     emitError: () => {},
     logger: { error: () => {}, warn: () => {} },
     helpers: {
-      requestWithAuthentication: { call: async () => ({}) },
+      requestWithAuthentication: {
+        call: async () => ({
+          capabilities: { waitForQueues: true, waitForQueuesMatch: true, waitForQueuesMatchValueFrom: true },
+        }),
+      },
       createDeferredPromise: deferred,
     },
   };

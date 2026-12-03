@@ -313,10 +313,9 @@ export class TheMqTrigger implements INodeType {
         }
         // Dynamic data matching requires a server that understands
         // object-form `{queue, match}` entries. Only enforce when the
-        // server publishes a capability; older servers fall back to the
-        // protocol-error path. `/capabilities` 404 (pre-3.5.0) is
-        // handled above. Match needs a server that supports it.
-        if (matchKey !== "" && caps?.capabilities?.waitForQueuesMatch === false) {
+        // server publishes `/capabilities`; `/capabilities` 404
+        // (pre-3.5.0) is handled above and falls back to protocol-error.
+        if (matchKey !== "" && caps?.capabilities?.waitForQueuesMatch !== true) {
           throw new NodeOperationError(
             this.getNode(),
             "Wait for Queues Match Key requires a TheMQ server with `waitForQueuesMatch` support.",
