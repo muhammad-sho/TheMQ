@@ -70,6 +70,7 @@ Failures return a stable body, never backend internals:
 | `CONFLICT`            | 409  | Message is not in the required state (e.g. settling a message that isn't leased)   |
 | `SERVICE_UNAVAILABLE` | 503  | Redis unreachable, queue full (`MAX_QUEUE_LENGTH`), or backend timeout (retryable) |
 | `INTERNAL_ERROR`      | 500  | Unexpected failure                                                                 |
+| `VALIDATION_ERROR`    | 429  | Rate limit exceeded; retry later (`details.retryable: true`)                       |
 
 ## Capabilities
 
@@ -79,7 +80,7 @@ so clients can detect support instead of probing errors:
 ```json
 {
   "service": "themq",
-  "version": "3.7.0",
+  "version": "3.8.1",
   "capabilities": {
     "waitForQueues": true,
     "waitForQueuesMatch": true,
@@ -277,13 +278,13 @@ consume: plain names for same-id, or `{queue, match?}` with `match.key`
 
 Client actions:
 
-| Action frame                                       | Reply                                                                                                     |
-| -------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
-| `{ "action": "ack", "id" }`                        | `{ "type": "acked", "id", "deliveries" }`                                                                 |
-| `{ "action": "requeue", "id", "data"?, "ttlMs"? }` | `{ "type": "requeued", "id", "queue", "requeued", "deadLettered", "state", "availableAt", "deliveries" }` |
-| `{ "action": "cancel" }`                           | `{ "type": "cancelled", "requeued" }`, then close `1000`                                                  |
+| Action frame                                                                              | Reply                                                                                                                        |
+| ----------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `{ "action": "ack", "id" }`                                                               | `{ "type": "acked", "id", "deliveries" }`                                                                                    |
+| `{ "action": "requeue", "id", "data"?, "ttlMs"?, "cancelHolder"?, "exceptExecutionId"? }` | `{ "type": "requeued", "id", "queue", "requeued", "deadLettered", "state", "availableAt", "deliveries", "cancelSignaled"? }` |
+| `{ "action": "cancel" }`                                                                  | `{ "type": "cancelled", "requeued" }`, then close `1000`                                                                     |
 
-Acknowledging/requeueing a held message over HTTP with
+Acknowledging/requeueing a held message over HTTP or WebSocket with
 `{"cancelHolder": true}` also asks the consumer holding the lease to stop
 the workflow processing it. Capable consumers receive:
 
@@ -306,8 +307,8 @@ Violations and settle failures arrive as
 `{ "type": "error", "code", "message", "id"? }` and never close the socket.
 Settling a message that is not leased reports `CONFLICT`, exactly like
 the HTTP endpoints. Requeue frames are strict: only `action`, `id`,
-`data`, and `ttlMs` are accepted; unknown fields report `PROTOCOL_ERROR`.
-`id` is validated like a message id.
+`data`, `ttlMs`, `cancelHolder`, and `exceptExecutionId` are accepted;
+unknown fields report `PROTOCOL_ERROR`. `id` is validated like a message id.
 
 Lifecycle:
 
@@ -362,9 +363,9 @@ state, availableAt, deliveries}`). The next delivery keeps the same id with
   response. `"exceptExecutionId"` (optional) is forwarded to the holder
   and must never be cancelled.
 - `GET /queues/{queue}/messages/{id}` includes a `holder` object:
-  `{"connected": boolean, "cancelExecution": boolean}`. A Delete client
-  can use it to refuse a cancel request before dropping the lease. Older
-  servers omit `holder`.
+  `{"connected": boolean, "cancelExecution": boolean, "executionId": string|null}`.
+  A Delete client can use it to refuse a cancel request before dropping
+  the lease or find the execution holding the message.
 - Only leased (`unacked`) messages can be settled — otherwise `409`.
   Waiting messages (never picked up) are edited with upsert instead.
 - **Settle ownership.** Queue + id identify the message; **no consumer
@@ -411,15 +412,17 @@ leased messages → `409`.
 
 Optional (off by default). Set `MAX_DELIVERY_ATTEMPTS` (e.g. `5`) and
 `DEAD_LETTER_QUEUE` (e.g. `dead`). When a message's `deliveryCount`
-reaches the cap and it would be requeued again (visibility expiry or
-`requeue`), it is moved instead to `DEAD_LETTER_QUEUE` as
-`<sourceQueue>:<id>`, preserving payload, `deliveryCount`, and
-`createdAt`. The source queue's `deadLettered` counter increments; the
-requeued message in the dead-letter queue starts ready. Requeueing a
-message to itself or acking first resets `deliveryCount` to `0`. A
-`requeue` onto a capped message reports `requeued: false,
-deadLettered: true` (`requeued` frame `deadLettered: true`). Inspect or
-consume the dead-letter queue like any other queue.
+reaches the cap and it would be returned (visibility expiry, `requeue`,
+consumer cancellation, or orphan recovery), it is moved instead to
+`DEAD_LETTER_QUEUE` as `<sourceQueue>:<id>`, preserving payload,
+`deliveryCount`, `createdAt`, and any saved `executionId`. The source
+queue's `deadLettered` counter increments; the copy starts ready.
+Messages already in the dead-letter queue are never re-dead-lettered.
+Acking removes a message; ordinary requeue preserves `deliveryCount`
+(only publishing a new message resets it). A `requeue` onto a capped
+message reports `requeued: false, deadLettered: true` (`requeued` frame
+`deadLettered: true`). Inspect or consume the dead-letter queue like any
+other queue.
 
 ## Cancel a consumer
 

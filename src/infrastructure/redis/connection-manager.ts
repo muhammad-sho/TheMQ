@@ -103,9 +103,9 @@ export class RedisConnectionManager {
     try {
       await Promise.all(clients.map((client) => waitForRedisReady(client, timeoutMs)));
     } catch (err) {
-      throw new Error(
-        `Redis is unreachable at ${this.url}: ${err instanceof Error ? err.message : String(err)}`,
-      );
+      const cause = err instanceof Error ? err.message : String(err);
+      // REDIS_URL can carry credentials; never include them in logs.
+      throw new Error(`Redis is unreachable: ${cause}`);
     }
   }
 

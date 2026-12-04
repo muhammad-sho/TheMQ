@@ -21,9 +21,11 @@ end
  */
 const DEAD_LETTER_HELPER = `
 local function dead_letter(msgKey, id, queue, meta, dlqRegistry, dlqMeta, dlqReady, dlqQueue, dlqMsgPrefix, now)
+  if dlqQueue == '' or queue == dlqQueue then return end
   local data = redis.call('HGET', msgKey, 'data')
   local deliveries = redis.call('HGET', msgKey, 'deliveries') or '0'
   local createdAt = redis.call('HGET', msgKey, 'createdAt') or now
+  local executionId = redis.call('HGET', msgKey, 'executionId') or ''
   local destId = queue .. ':' .. id
   if redis.call('SISMEMBER', dlqRegistry, dlqQueue) == 0 then
     redis.call('SADD', dlqRegistry, dlqQueue)
@@ -32,12 +34,14 @@ local function dead_letter(msgKey, id, queue, meta, dlqRegistry, dlqMeta, dlqRea
     init_meta(dlqMeta, now)
   end
   local destKey = dlqMsgPrefix .. destId
+  local existing = redis.call('EXISTS', destKey)
+  redis.call('LREM', dlqReady, 0, destId)
   redis.call('HSET', destKey,
     'id', destId, 'queue', dlqQueue, 'data', data or 'null', 'state', 'ready',
     'consumer', '', 'deliveries', deliveries, 'availableAt', now, 'visibleAt', 0,
-    'createdAt', createdAt, 'updatedAt', now, 'waitSince', 0)
+    'createdAt', createdAt, 'updatedAt', now, 'waitSince', 0, 'executionId', executionId)
   redis.call('RPUSH', dlqReady, destId)
-  redis.call('HINCRBY', dlqMeta, 'published', 1)
+  if existing == 0 then redis.call('HINCRBY', dlqMeta, 'published', 1) end
   redis.call('DEL', msgKey)
   redis.call('HINCRBY', meta, 'deadLettered', 1)
 end
@@ -190,7 +194,7 @@ local function reclaim_expired(meta, ready, unacked, msgPrefix, pendPrefix, now,
     end
     if redis.call('EXISTS', m) == 1 then
       local deliveries = tonumber(redis.call('HGET', m, 'deliveries')) or 0
-      if maxAttempts > 0 and deliveries >= maxAttempts and dlqQueue ~= '' then
+      if maxAttempts > 0 and deliveries >= maxAttempts and dlqQueue ~= '' and queue ~= dlqQueue then
         dead_letter(m, id, queue, meta, dlqRegistry, dlqMeta, dlqReady, dlqQueue, dlqMsgPrefix, now)
         dead = dead + 1
       else
@@ -408,13 +412,13 @@ else
     effPrefetch = tonumber(ARGV[10])
   end
 end
-promote_due(KEYS[3], KEYS[4], ARGV[8], now, scan)
-local _, dead = reclaim_expired(KEYS[2], KEYS[3], KEYS[5], ARGV[8], ARGV[9], now, scan,
+local promoted = promote_due(KEYS[3], KEYS[4], ARGV[8], now, scan)
+local reclaimed, dead = reclaim_expired(KEYS[2], KEYS[3], KEYS[5], ARGV[8], ARGV[9], now, scan,
   maxAttempts, KEYS[8], KEYS[9], KEYS[10], dlqQueue, dlqMsgPrefix, ARGV[1])
 local outstanding = redis.call('SCARD', KEYS[7])
 local allowed = math.min(tonumber(ARGV[3]), effPrefetch - outstanding)
 if allowed <= 0 then
-  return {'OK', 0, outstanding}
+  return {'OK', 0, outstanding, promoted, reclaimed, dead}
 end
 local delivered = 0
 local out = {'OK', 0, 0}
@@ -498,6 +502,9 @@ end
 redis.call('HINCRBY', KEYS[2], 'delivered', delivered)
 out[2] = delivered
 out[3] = outstanding + delivered
+table.insert(out, promoted)
+table.insert(out, reclaimed)
+table.insert(out, dead)
 return out
 `;
 
@@ -553,13 +560,13 @@ if owner and owner ~= '' then
 end
 local maxAttempts = tonumber(ARGV[7]) or 0
 local dlqQueue = ARGV[8]
-if maxAttempts > 0 and deliveries >= maxAttempts and dlqQueue ~= '' then
+if ARGV[4] ~= '' then
+  redis.call('HSET', KEYS[5], 'data', ARGV[4])
+end
+if maxAttempts > 0 and deliveries >= maxAttempts and dlqQueue ~= '' and ARGV[6] ~= dlqQueue then
   dead_letter(KEYS[5], ARGV[1], ARGV[6], KEYS[1], KEYS[6], KEYS[7], KEYS[8],
     dlqQueue, ARGV[9], ARGV[2])
   return {'DLQ', deliveries, owner or ''}
-end
-if ARGV[4] ~= '' then
-  redis.call('HSET', KEYS[5], 'data', ARGV[4])
 end
 local next = place_waiting(KEYS[2], KEYS[3], ARGV[1], ARGV[5], ARGV[2])
 redis.call('HSET', KEYS[5], 'state', next, 'consumer', '', 'visibleAt', 0,
@@ -627,25 +634,37 @@ return {'OK', next}
 /**
  * Cancel a consumer: requeue its leased messages, page by page.
  * Idempotent — cancelling an unknown consumer returns zero.
- * KEYS: meta, ready, unacked, consumers, pending
- * ARGV: consumer, now, msgPrefix, cursor, count
+ * KEYS: meta, ready, unacked, consumers, pending, dlqRegistry, dlqMeta, dlqReady
+ * ARGV: consumer, now, msgPrefix, cursor, count, maxAttempts,
+ *       dlqQueue('' = disabled), dlqMsgPrefix, queue
  * Returns {'OK', requeued, nextCursor}. When nextCursor is '0' the pass
  * finished and the pending set + consumer entry were removed.
  */
-export const CANCEL_CONSUMER_SCRIPT = `
+export const CANCEL_CONSUMER_SCRIPT = `${META_HELPERS}${DEAD_LETTER_HELPER}
 local res = redis.call('SSCAN', KEYS[5], ARGV[4], 'COUNT', tonumber(ARGV[5]))
 local next = res[1]
 local requeued = 0
+local maxAttempts = tonumber(ARGV[6]) or 0
+local dlqQueue = ARGV[7]
+local dlqMsgPrefix = ARGV[8]
+local queue = ARGV[9]
 for _, id in ipairs(res[2]) do
   redis.call('ZREM', KEYS[3], id)
   local m = ARGV[3] .. id
   if redis.call('EXISTS', m) == 1 and redis.call('HGET', m, 'state') == 'unacked' then
-    redis.call('HSET', m, 'state', 'ready', 'consumer', '', 'visibleAt', 0,
-      'updatedAt', ARGV[2], 'waitSince', 0, 'executionId', '')
-    redis.call('RPUSH', KEYS[2], id)
-    requeued = requeued + 1
+    redis.call('SREM', KEYS[5], id)
+    local deliveries = tonumber(redis.call('HGET', m, 'deliveries')) or 0
+    if maxAttempts > 0 and deliveries >= maxAttempts and dlqQueue ~= '' and queue ~= dlqQueue then
+      dead_letter(m, id, queue, KEYS[1], KEYS[6], KEYS[7], KEYS[8], dlqQueue, dlqMsgPrefix, ARGV[2])
+    else
+      redis.call('HSET', m, 'state', 'ready', 'consumer', '', 'visibleAt', 0,
+        'updatedAt', ARGV[2], 'waitSince', 0, 'executionId', '')
+      redis.call('RPUSH', KEYS[2], id)
+      requeued = requeued + 1
+    end
+  else
+    redis.call('SREM', KEYS[5], id)
   end
-  redis.call('SREM', KEYS[5], id)
 end
 if requeued > 0 then
   redis.call('HINCRBY', KEYS[1], 'requeued', requeued)
@@ -661,31 +680,40 @@ return {'OK', requeued, next}
  * Boot recovery: requeue every leased message of a queue. Only safe when
  * no consumer can be live (single-instance startup) — it drops the whole
  * consumer registry and all pending sets for the queue.
- * KEYS: registry, meta, ready, unacked, consumers
- * ARGV: queue, now, msgPrefix, pendPrefix, cursor, count
+ * KEYS: registry, meta, ready, unacked, consumers, dlqRegistry, dlqMeta, dlqReady
+ * ARGV: queue, now, msgPrefix, pendPrefix, cursor, count, maxAttempts,
+ *       dlqQueue('' = disabled), dlqMsgPrefix
  * Returns {'NOT_FOUND'} | {'OK', requeued, nextCursor}.
  */
-export const RECOVER_ORPHANS_SCRIPT = `
+export const RECOVER_ORPHANS_SCRIPT = `${META_HELPERS}${DEAD_LETTER_HELPER}
 if redis.call('SISMEMBER', KEYS[1], ARGV[1]) == 0 then
   return {'NOT_FOUND'}
 end
 local res = redis.call('ZSCAN', KEYS[4], ARGV[5], 'COUNT', tonumber(ARGV[6]))
 local next = res[1]
 local requeued = 0
+local maxAttempts = tonumber(ARGV[7]) or 0
+local dlqQueue = ARGV[8]
+local dlqMsgPrefix = ARGV[9]
 for i = 1, #res[2], 2 do
   local id = res[2][i]
   redis.call('ZREM', KEYS[4], id)
   local m = ARGV[3] .. id
   if redis.call('EXISTS', m) == 1 and redis.call('HGET', m, 'state') == 'unacked' then
     local owner = redis.call('HGET', m, 'consumer')
-    redis.call('HSET', m, 'state', 'ready', 'consumer', '', 'visibleAt', 0,
-      'updatedAt', ARGV[2], 'waitSince', 0, 'executionId', '')
-    redis.call('RPUSH', KEYS[3], id)
-    requeued = requeued + 1
     if owner and owner ~= '' then
       local pend = ARGV[4] .. owner .. '${PENDING_SUFFIX}'
       redis.call('SREM', pend, id)
       redis.call('DEL', pend)
+    end
+    local deliveries = tonumber(redis.call('HGET', m, 'deliveries')) or 0
+    if maxAttempts > 0 and deliveries >= maxAttempts and dlqQueue ~= '' and ARGV[1] ~= dlqQueue then
+      dead_letter(m, id, ARGV[1], KEYS[2], KEYS[6], KEYS[7], KEYS[8], dlqQueue, dlqMsgPrefix, ARGV[2])
+    else
+      redis.call('HSET', m, 'state', 'ready', 'consumer', '', 'visibleAt', 0,
+        'updatedAt', ARGV[2], 'waitSince', 0, 'executionId', '')
+      redis.call('RPUSH', KEYS[3], id)
+      requeued = requeued + 1
     end
   end
 end

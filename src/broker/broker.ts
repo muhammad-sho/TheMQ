@@ -72,7 +72,7 @@ export interface PublishOptions {
 }
 
 /** Conflict policy for publish-with-existing-id. */
-export type PublishConflictPolicy = "error" | "skip";
+type PublishConflictPolicy = "error" | "skip";
 
 export interface PublishedMessage {
   id: string;
@@ -334,8 +334,8 @@ export class BrokerService {
     this.register("themqDeleteMessage", DELETE_MESSAGE_SCRIPT, 4);
     this.register("themqSetExecutionId", SET_EXECUTION_SCRIPT, 1);
     this.register("themqSetTtl", SET_TTL_SCRIPT, 4);
-    this.register("themqCancelConsumer", CANCEL_CONSUMER_SCRIPT, 5);
-    this.register("themqRecoverOrphans", RECOVER_ORPHANS_SCRIPT, 5);
+    this.register("themqCancelConsumer", CANCEL_CONSUMER_SCRIPT, 8);
+    this.register("themqRecoverOrphans", RECOVER_ORPHANS_SCRIPT, 8);
     this.register("themqSweep", SWEEP_SCRIPT, 7);
     this.register("themqStats", STATS_SCRIPT, 6);
   }
@@ -782,6 +782,15 @@ export class BrokerService {
         visibleAt: noExpiry ? 0 : now + visibilityMs,
       });
     }
+    const promoted = asNumber(parts[parts.length - 3], "consume");
+    const reclaimed = asNumber(parts[parts.length - 2], "consume");
+    const dead = asNumber(parts[parts.length - 1], "consume");
+    if (promoted > 0 || reclaimed > 0 || dead > 0) {
+      this.notifyChanged(queue);
+      if (dead > 0 && this.options.deadLetterQueue !== undefined) {
+        this.notifyChanged(this.options.deadLetterQueue);
+      }
+    }
     return { consumerId, messages };
   }
 
@@ -955,6 +964,7 @@ export class BrokerService {
     const now = Date.now();
     let cursor = "0";
     let requeued = 0;
+    const dlq = deadLetterKeys(this.options.prefix, this.options.deadLetterQueue);
     // Page the pending set instead of loading it whole.
     for (let page = 0; page < CANCEL_MAX_PAGES; page += 1) {
       let reply: unknown;
@@ -965,11 +975,18 @@ export class BrokerService {
           keys.unacked,
           keys.consumers,
           pendingKey(keys, consumerId),
+          dlq?.registry ?? "",
+          dlq?.meta ?? "",
+          dlq?.ready ?? "",
           consumerId,
           now,
           keys.messagePrefix,
           cursor,
           SCAN_COUNT,
+          this.options.maxDeliveryAttempts,
+          this.options.deadLetterQueue ?? "",
+          dlq?.messagePrefix ?? "",
+          queue,
         ]);
       } catch (err) {
         throw classifyBackendError(err, "cancel consumer");
@@ -983,6 +1000,9 @@ export class BrokerService {
     // still redeliver on visibility timeout, deadline-free ones are
     // recovered on restart or the next cancel — never silently dropped.
     if (requeued > 0) this.notifyChanged(queue);
+    if (dlq !== undefined && this.options.maxDeliveryAttempts > 0) {
+      this.notifyChanged(this.options.deadLetterQueue as string);
+    }
     return { requeued };
   }
 
@@ -997,6 +1017,7 @@ export class BrokerService {
     const now = Date.now();
     let cursor = "0";
     let requeued = 0;
+    const dlq = deadLetterKeys(this.options.prefix, this.options.deadLetterQueue);
     for (let page = 0; page < RECOVER_MAX_PAGES; page += 1) {
       let reply: unknown;
       try {
@@ -1006,12 +1027,18 @@ export class BrokerService {
           keys.ready,
           keys.unacked,
           keys.consumers,
+          dlq?.registry ?? "",
+          dlq?.meta ?? "",
+          dlq?.ready ?? "",
           queue,
           now,
           keys.messagePrefix,
           keys.pendingPrefix,
           cursor,
           SCAN_COUNT,
+          this.options.maxDeliveryAttempts,
+          this.options.deadLetterQueue ?? "",
+          dlq?.messagePrefix ?? "",
         ]);
       } catch (err) {
         throw classifyBackendError(err, "recover orphaned leases");
@@ -1025,6 +1052,9 @@ export class BrokerService {
       if (cursor === "0") break;
     }
     if (requeued > 0) this.notifyChanged(queue);
+    if (dlq !== undefined && this.options.maxDeliveryAttempts > 0) {
+      this.notifyChanged(this.options.deadLetterQueue as string);
+    }
     return { requeued };
   }
 

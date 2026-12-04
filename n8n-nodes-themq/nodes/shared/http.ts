@@ -7,16 +7,16 @@ export interface RequestContext {
   baseUrl?: string;
 }
 
-export function encode(value: string): string {
+function encode(value: string): string {
   return encodeURIComponent(value);
 }
 
 /** Strip trailing slashes so `baseUrl + path` never doubles them. */
 export function normalizeBaseUrl(baseUrl: string): string {
-  return baseUrl.replace(/\/+$/, "");
+  return baseUrl.trim().replace(/\/+$/, "");
 }
 
-export function queuePath(queue: string): string {
+function queuePath(queue: string): string {
   return `/queues/${encode(queue)}`;
 }
 

@@ -41,6 +41,8 @@ interface TriggerOptions {
   waitForQueuesMatchValue?: unknown;
   /** Derive match value from source message, e.g. `id` or `data.<key>`. */
   waitForQueuesMatchValueFrom?: string;
+  /** Release a dependency-gated message after this many ms (0 = wait forever). */
+  waitForQueuesTimeoutMs?: number;
 }
 
 interface TheMqCredentials {
@@ -56,12 +58,21 @@ interface ReadyInfo {
 
 type RaceResult = { kind: "hook"; real: boolean } | { kind: "run"; data: IRun };
 
+interface PendingSettle {
+  action: "ack" | "requeue";
+  resolve: () => void;
+  reject: (err: Error) => void;
+}
+
 /** Bounds mirror the server contract (prefetch cap). */
 const MAX_CONCURRENT_CAP = 1000;
 const IMMEDIATE_PREFETCH = 1000;
 const MANUAL_PREFETCH = 1;
+const WAIT_FOR_QUEUES_TIMEOUT_MIN_MS = 100;
+const WAIT_FOR_QUEUES_TIMEOUT_MAX_MS = 86_400_000;
 const CONNECT_TIMEOUT_MS = 15_000;
 const HELLO_TIMEOUT_MS = 15_000;
+const MANUAL_MESSAGE_TIMEOUT_MS = 15_000;
 const SETTLE_TIMEOUT_MS = 10_000;
 const CLOSE_GRACE_MS = 5000;
 const CLOSE_WAIT_MAX_ROUNDS = 60;
@@ -90,6 +101,13 @@ function describeConnectionError(error: unknown, queue: string, baseUrl: string)
 
 function asJson(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
+}
+
+function isAckResponse(data: unknown, message: DeliveredMessage, queue: string): boolean {
+  const json = asJson(data);
+  if (json["acked"] !== true) return false;
+  if ((json["messageId"] ?? json["id"]) !== message.id) return false;
+  return json["queue"] === undefined || json["queue"] === queue;
 }
 
 export class TheMqTrigger implements INodeType {
@@ -218,6 +236,14 @@ export class TheMqTrigger implements INodeType {
             description:
               "Derive value from the source message instead of a literal, e.g. `id` or `data.<key>`. Mutually exclusive with Match Value.",
           },
+          {
+            displayName: "Wait for Queues Timeout (Ms)",
+            name: "waitForQueuesTimeoutMs",
+            type: "number",
+            default: 0,
+            description:
+              "Release a dependency-gated message after this many milliseconds; 0 waits forever. Minimum 100 when set.",
+          },
         ],
       },
       {
@@ -236,7 +262,7 @@ export class TheMqTrigger implements INodeType {
   };
 
   async trigger(this: ITriggerFunctions): Promise<ITriggerResponse> {
-    const queue = this.getNodeParameter("queue") as string;
+    const queue = (this.getNodeParameter("queue") as string).trim();
     const options = this.getNodeParameter("options", {}) as TriggerOptions;
 
     const acknowledgeMode: AcknowledgeMode = options.acknowledge ?? "immediately";
@@ -267,6 +293,9 @@ export class TheMqTrigger implements INodeType {
     // no longer contain the same id. The check runs inside the atomic
     // consume script, so the message is never leased while it waits.
     const waitForQueueNames = parseQueueNames(options.waitForQueues);
+    if (waitForQueueNames.length > 20) {
+      throw new NodeOperationError(this.getNode(), "Wait for Queues accepts at most 20 queues.");
+    }
     if (waitForQueueNames.includes(queue)) {
       throw new NodeOperationError(
         this.getNode(),
@@ -277,7 +306,7 @@ export class TheMqTrigger implements INodeType {
     // Optional dynamic match applied to every selected dependency queue.
     // String comma-separated names stay backward compatible; with a match
     // key, entries become `{queue, match}` objects. `value` + `valueFrom`
-    // are mutually exclusive; `valueFrom` wins locally so both aren't sent.
+    // are mutually exclusive.
     const matchKey = (options.waitForQueuesMatchKey ?? "").trim();
     const matchValueFrom = (options.waitForQueuesMatchValueFrom ?? "").trim();
     let waitForQueues: Array<string | { queue: string; match?: unknown }> = waitForQueueNames;
@@ -285,15 +314,33 @@ export class TheMqTrigger implements INodeType {
       const matchValue = options.waitForQueuesMatchValue;
       const match: Record<string, unknown> = { key: matchKey };
       if (matchValueFrom !== "") {
+        if (matchValue !== undefined && matchValue !== null) {
+          throw new NodeOperationError(
+            this.getNode(),
+            "Match Value and Match Value From are mutually exclusive.",
+          );
+        }
         match["valueFrom"] = matchValueFrom;
       } else {
         match["value"] = matchValue === undefined ? null : matchValue;
       }
       waitForQueues = waitForQueueNames.map((q) => ({ queue: q, match }));
     }
+    const waitForQueuesTimeoutMs = options.waitForQueuesTimeoutMs ?? 0;
+    if (
+      !Number.isInteger(waitForQueuesTimeoutMs) ||
+      waitForQueuesTimeoutMs < 0 ||
+      waitForQueuesTimeoutMs > WAIT_FOR_QUEUES_TIMEOUT_MAX_MS ||
+      (waitForQueuesTimeoutMs > 0 && waitForQueuesTimeoutMs < WAIT_FOR_QUEUES_TIMEOUT_MIN_MS)
+    ) {
+      throw new NodeOperationError(
+        this.getNode(),
+        `Wait for Queues Timeout must be 0 or an integer between ${String(WAIT_FOR_QUEUES_TIMEOUT_MIN_MS)} and ${String(WAIT_FOR_QUEUES_TIMEOUT_MAX_MS)} ms.`,
+      );
+    }
 
     const credentials = (await this.getCredentials("theMqApi")) as unknown as TheMqCredentials;
-    const baseUrl = normalizeBaseUrl(credentials.baseUrl ?? "");
+    const baseUrl = normalizeBaseUrl((credentials.baseUrl ?? "").trim());
     const apiToken = credentials.apiToken ?? "";
     const wsUrl = `${baseUrl.replace(/^http/, "ws")}/queues/${encodeURIComponent(queue)}/subscribe`;
 
@@ -308,7 +355,12 @@ export class TheMqTrigger implements INodeType {
           url: "/capabilities",
           json: true,
         })) as {
-          capabilities?: { waitForQueues?: boolean; waitForQueuesMatch?: boolean };
+          capabilities?: {
+            waitForQueues?: boolean;
+            waitForQueuesMatch?: boolean;
+            waitForQueuesMatchValueFrom?: boolean;
+            waitForQueuesTimeout?: boolean;
+          };
         };
         if (caps?.capabilities?.waitForQueues === false) {
           throw new NodeOperationError(
@@ -326,18 +378,34 @@ export class TheMqTrigger implements INodeType {
             "Wait for Queues Match Key requires a TheMQ server with `waitForQueuesMatch` support.",
           );
         }
+        if (matchValueFrom !== "" && caps?.capabilities?.waitForQueuesMatchValueFrom !== true) {
+          throw new NodeOperationError(
+            this.getNode(),
+            "Wait for Queues Match Value From requires a TheMQ server with `waitForQueuesMatchValueFrom` support.",
+          );
+        }
+        if (waitForQueuesTimeoutMs > 0 && caps?.capabilities?.waitForQueuesTimeout !== true) {
+          throw new NodeOperationError(
+            this.getNode(),
+            "Wait for Queues Timeout requires a TheMQ server with `waitForQueuesTimeout` support.",
+          );
+        }
       } catch (error) {
         if (error instanceof NodeOperationError) throw error;
-        if (apiCodeOf(error) !== "NOT_FOUND") {
-          // Older servers without /capabilities fall through to the
-          // websocket protocol-error path below.
-          if (!/404/.test(errorMessage(error))) {
-            throw new NodeOperationError(
-              this.getNode(),
-              describeApiError(error, { operation: "check capabilities", baseUrl }),
-            );
-          }
+        const httpCode = (error as { httpCode?: unknown }).httpCode;
+        const missingCapabilities =
+          apiCodeOf(error) === "NOT_FOUND" ||
+          httpCode === "404" ||
+          httpCode === 404 ||
+          /404/.test(errorMessage(error));
+        if (!missingCapabilities) {
+          throw new NodeOperationError(
+            this.getNode(),
+            describeApiError(error, { operation: "check capabilities", baseUrl }),
+          );
         }
+        // Older servers without /capabilities fall through to the
+        // websocket protocol-error path below.
       }
     }
 
@@ -357,8 +425,8 @@ export class TheMqTrigger implements INodeType {
       );
     }
 
-    const inflight = new Set<string>();
-    const pendingSettles = new Map<string, { resolve: () => void; reject: (err: Error) => void }>();
+    const inflight = new Set<symbol>();
+    const pendingSettles = new Map<string, PendingSettle[]>();
     let closeRequested = false;
     let socket: WebSocket | undefined;
     let activeConsumerId = "";
@@ -403,6 +471,11 @@ export class TheMqTrigger implements INodeType {
         });
         candidate.once("error", (err: Error) => {
           clearTimeout(timer);
+          try {
+            candidate.close(WS_NORMAL_CLOSE, "Connect failed");
+          } catch {
+            // ignore — socket is already gone
+          }
           reject(new Error(describeConnectionError(err, queue, baseUrl)));
         });
       });
@@ -432,6 +505,7 @@ export class TheMqTrigger implements INodeType {
           clearTimeout(timer);
           candidate.off("message", onFrame);
           candidate.off("close", onClose);
+          candidate.off("error", onError);
         };
         const onFrame = (raw: WebSocket.RawData): void => {
           const frame = parseFrame(raw);
@@ -449,13 +523,28 @@ export class TheMqTrigger implements INodeType {
             reject(new Error(`TheMQ ${code}: ${message}`));
           }
         };
-        const onClose = (): void => {
+        const onClose = (code: number): void => {
           cleanup();
-          reject(new Error("TheMQ connection closed before the hello reply"));
+          reject(
+            new Error(`TheMQ connection closed before the hello reply (code ${String(code)})`),
+          );
+        };
+        const onError = (err: Error): void => {
+          cleanup();
+          reject(new Error(describeConnectionError(err, queue, baseUrl)));
         };
         candidate.on("message", onFrame);
         candidate.once("close", onClose);
+        candidate.once("error", onError);
       });
+    };
+
+    const removePendingSettle = (id: string, pending: PendingSettle): void => {
+      const list = pendingSettles.get(id);
+      if (list === undefined) return;
+      const index = list.indexOf(pending);
+      if (index >= 0) list.splice(index, 1);
+      if (list.length === 0) pendingSettles.delete(id);
     };
 
     /** Acknowledge/requeue over the persistent connection. */
@@ -466,11 +555,8 @@ export class TheMqTrigger implements INodeType {
           reject(new Error("TheMQ connection is not open"));
           return;
         }
-        const timer = setTimeout(() => {
-          pendingSettles.delete(id);
-          reject(new Error("Timed out settling the TheMQ message"));
-        }, SETTLE_TIMEOUT_MS);
-        pendingSettles.set(id, {
+        const pending: PendingSettle = {
+          action,
           resolve: () => {
             clearTimeout(timer);
             resolve();
@@ -479,11 +565,18 @@ export class TheMqTrigger implements INodeType {
             clearTimeout(timer);
             reject(err);
           },
-        });
+        };
+        const timer = setTimeout(() => {
+          removePendingSettle(id, pending);
+          reject(new Error("Timed out settling the TheMQ message"));
+        }, SETTLE_TIMEOUT_MS);
+        const list = pendingSettles.get(id) ?? [];
+        list.push(pending);
+        pendingSettles.set(id, list);
         try {
           current.send(JSON.stringify({ action, id }));
         } catch (error) {
-          pendingSettles.delete(id);
+          removePendingSettle(id, pending);
           clearTimeout(timer);
           reject(error instanceof Error ? error : new Error(String(error)));
         }
@@ -499,13 +592,37 @@ export class TheMqTrigger implements INodeType {
       }
     };
 
+    const settleSafely = async (action: "ack" | "requeue", id: string): Promise<void> => {
+      try {
+        await settle(action, id);
+      } catch (error) {
+        // A failed ack must not strand a held message; requeue once.
+        if (action !== "ack") {
+          log("error", `message "${id}": settlement failed: ${errorMessage(error)}`);
+          return;
+        }
+        try {
+          await settle("requeue", id);
+        } catch (requeueError) {
+          log(
+            "error",
+            `message "${id}": settlement failed (${errorMessage(error)}); requeue failed: ${errorMessage(requeueError)}`,
+          );
+        }
+      }
+    };
+
     const routeReplyFrame = (frame: IDataObject): void => {
       const id = frame["id"];
       if (typeof id !== "string") return;
-      const pending = pendingSettles.get(id);
-      if (!pending) return;
-      pendingSettles.delete(id);
-      if (frame["type"] === "acked" || frame["type"] === "requeued") {
+      const list = pendingSettles.get(id);
+      const pending = list?.shift();
+      if (pending === undefined) return;
+      if (list?.length === 0) pendingSettles.delete(id);
+      if (
+        (pending.action === "ack" && frame["type"] === "acked") ||
+        (pending.action === "requeue" && frame["type"] === "requeued")
+      ) {
         pending.resolve();
       } else if (frame["type"] === "error") {
         const code = frameString(frame["code"]) || "ERROR";
@@ -527,17 +644,19 @@ export class TheMqTrigger implements INodeType {
         data: message.data as IDataObject,
         deliveryCount: message.deliveryCount,
         redelivered: message.redelivered,
+        dependencyTimedOut: message.dependencyTimedOut,
       },
     });
 
     const handleMessage = async (message: DeliveredMessage): Promise<void> => {
       if (closeRequested) return;
-      inflight.add(message.id);
+      const token = Symbol(message.id);
+      inflight.add(token);
       try {
         const item = toItem(message);
         if (acknowledgeMode === "immediately") {
           this.emit([[item]]);
-          await settle("ack", message.id);
+          await settleSafely("ack", message.id);
           return;
         }
         if (acknowledgeMode === "laterMessageNode") {
@@ -550,19 +669,18 @@ export class TheMqTrigger implements INodeType {
           const first = await Promise.race<RaceResult>([
             responsePromiseHook.promise.then((data): RaceResult => ({
               kind: "hook",
-              real:
-                data !== null && typeof data === "object" && Object.keys(data as object).length > 0,
+              real: isAckResponse(data, message, queue),
             })),
             responsePromise.promise.then((data): RaceResult => ({ kind: "run", data })),
           ]);
           if (first.kind === "hook" && first.real) {
-            await settle("ack", message.id);
+            await settleSafely("ack", message.id);
           } else {
             const run = first.kind === "run" ? first.data : await responsePromise.promise;
             if (run?.data?.resultData?.error) {
-              await settle("requeue", message.id);
+              await settleSafely("requeue", message.id);
             } else {
-              await settle("ack", message.id);
+              await settleSafely("ack", message.id);
             }
           }
           return;
@@ -572,15 +690,16 @@ export class TheMqTrigger implements INodeType {
         const run = await responsePromise.promise;
         if (run?.data?.resultData?.error) {
           if (acknowledgeMode === "executionFinishesSuccessfully") {
-            await settle("requeue", message.id);
+            await settleSafely("requeue", message.id);
             return;
           }
         }
-        await settle("ack", message.id);
+        await settleSafely("ack", message.id);
       } catch (error) {
         log("error", `message "${message.id}": ${errorMessage(error)}`);
+        await settleSafely("requeue", message.id);
       } finally {
-        inflight.delete(message.id);
+        inflight.delete(token);
       }
     };
 
@@ -588,6 +707,7 @@ export class TheMqTrigger implements INodeType {
       const frame = parseFrame(raw);
       if (frame === undefined) return;
       if (frame["type"] === "message") {
+        if (isManualRun) return;
         const delivered = parseDeliveredMessage(frame);
         if (delivered) void handleMessage(delivered);
         return;
@@ -603,8 +723,8 @@ export class TheMqTrigger implements INodeType {
     };
 
     const rejectPendingSettles = (message: string): void => {
-      for (const [, pending] of pendingSettles) {
-        pending.reject(new Error(message));
+      for (const pendingList of pendingSettles.values()) {
+        for (const pending of pendingList) pending.reject(new Error(message));
       }
       pendingSettles.clear();
     };
@@ -647,42 +767,53 @@ export class TheMqTrigger implements INodeType {
     ): Promise<DeliveredMessage[]> => {
       const candidate = await openSocket();
       socket = candidate;
-      candidate.send(
-        JSON.stringify({
-          action: "hello",
-          prefetch: helloPrefetch,
-          ...(waitForQueues.length > 0 ? { waitForQueues } : {}),
-        }),
-      );
-      const ready = await waitReady(candidate).catch((error: unknown) => {
-        const message = errorMessage(error);
-        if (waitForQueueNames.length > 0 && message.includes("PROTOCOL_ERROR")) {
-          throw new Error(`${message} Wait for Queues requires TheMQ 3.4.0 or newer.`);
+      try {
+        candidate.send(
+          JSON.stringify({
+            action: "hello",
+            prefetch: helloPrefetch,
+            ...(waitForQueues.length > 0 ? { waitForQueues } : {}),
+            ...(waitForQueuesTimeoutMs > 0 ? { waitForQueuesTimeoutMs } : {}),
+          }),
+        );
+        const ready = await waitReady(candidate).catch((error: unknown) => {
+          const message = errorMessage(error);
+          if (waitForQueueNames.length > 0 && message.includes("PROTOCOL_ERROR")) {
+            throw new Error(`${message} Wait for Queues requires TheMQ 3.4.0 or newer.`);
+          }
+          throw error;
+        });
+        activeConsumerId = ready.consumerId;
+        if (attachMessageHandler) {
+          candidate.on("message", onSocketFrame);
+        }
+        candidate.on("error", (err: Error) => {
+          log("error", err.message);
+        });
+        candidate.on("close", (code: number) => {
+          if (socket === candidate) socket = undefined;
+          rejectPendingSettles("TheMQ connection closed");
+          if (closeRequested) return;
+          // Manual test runs fail visibly; the live trigger rides out
+          // transport drops (server restarts, deploys, blips) by
+          // reconnecting — the server requeued our leases on its side.
+          // Only rejections no retry can fix surface as errors.
+          if (isManualRun || NO_RECONNECT_CLOSE.has(code)) {
+            this.emitError(new Error(`TheMQ connection closed (code ${String(code)})`));
+            return;
+          }
+          scheduleReconnect();
+        });
+        return ready.early;
+      } catch (error) {
+        if (socket === candidate) socket = undefined;
+        try {
+          candidate.close(WS_NORMAL_CLOSE, "Subscribe failed");
+        } catch {
+          // ignore — socket is already gone
         }
         throw error;
-      });
-      activeConsumerId = ready.consumerId;
-      if (attachMessageHandler) {
-        candidate.on("message", onSocketFrame);
       }
-      candidate.on("error", (err: Error) => {
-        log("error", err.message);
-      });
-      candidate.on("close", (code: number) => {
-        if (socket === candidate) socket = undefined;
-        rejectPendingSettles("TheMQ connection closed");
-        if (closeRequested) return;
-        // Manual test runs fail visibly; the live trigger rides out
-        // transport drops (server restarts, deploys, blips) by
-        // reconnecting — the server requeued our leases on its side.
-        // Only rejections no retry can fix surface as errors.
-        if (isManualRun || NO_RECONNECT_CLOSE.has(code)) {
-          this.emitError(new Error(`TheMQ connection closed (code ${String(code)})`));
-          return;
-        }
-        scheduleReconnect();
-      });
-      return ready.early;
     };
 
     /** Re-establish the consumer after a drop; back off while unreachable. */
@@ -732,36 +863,50 @@ export class TheMqTrigger implements INodeType {
         // Catch one message for the editor test run, then disconnect.
         // No execution hooks here: the test run settles it immediately.
         // Hello uses prefetch 1, so at most one message can arrive early.
-        const early = await connectConsumer(MANUAL_PREFETCH, false);
-        const first =
-          early.length > 0
-            ? early[0]
-            : await new Promise<DeliveredMessage | undefined>((resolve) => {
-                const current = socket;
-                if (!current) {
-                  resolve(undefined);
-                  return;
-                }
-                const onFrame = (raw: WebSocket.RawData): void => {
-                  const frame = parseFrame(raw);
-                  if (frame === undefined) return;
-                  if (frame["type"] === "message") {
-                    const delivered = parseDeliveredMessage(frame);
-                    if (delivered) {
-                      current.off("message", onFrame);
-                      resolve(delivered);
-                    }
+        let cleanupManual = (): void => {};
+        try {
+          const early = await connectConsumer(MANUAL_PREFETCH, true);
+          const first =
+            early[0] ??
+            (await new Promise<DeliveredMessage>((resolve, reject) => {
+              const current = socket;
+              if (!current) {
+                reject(new Error("TheMQ connection is not open"));
+                return;
+              }
+              const timer = setTimeout(() => {
+                cleanupManual();
+                reject(new Error("Timed out waiting for a message in manual mode"));
+              }, MANUAL_MESSAGE_TIMEOUT_MS);
+              const onFrame = (raw: WebSocket.RawData): void => {
+                const frame = parseFrame(raw);
+                if (frame === undefined) return;
+                if (frame["type"] === "message") {
+                  const delivered = parseDeliveredMessage(frame);
+                  if (delivered) {
+                    cleanupManual();
+                    resolve(delivered);
                   }
-                };
-                current.on("message", onFrame);
-              });
-        if (first) {
+                }
+              };
+              const onClose = (): void => {
+                cleanupManual();
+                reject(new Error("TheMQ connection closed before a message arrived"));
+              };
+              cleanupManual = (): void => {
+                clearTimeout(timer);
+                current.off("message", onFrame);
+                current.off("close", onClose);
+              };
+              current.on("message", onFrame);
+              current.once("close", onClose);
+            }));
           this.emit([[toItem(first)]]);
-          await settle("ack", first.id).catch((error: unknown) => {
-            log("error", `message "${first.id}": ${errorMessage(error)}`);
-          });
+          await settleSafely("ack", first.id);
+        } finally {
+          cleanupManual();
+          await closeFunction();
         }
-        await closeFunction();
       };
 
       return {
@@ -772,8 +917,13 @@ export class TheMqTrigger implements INodeType {
 
     // Initial connect still throws: misconfiguration (bad URL, bad
     // token) must fail activation visibly. Only established drops
-    // reconnect.
-    await establish();
+    // reconnect. Clean up any partial socket; no closeFunction is returned.
+    try {
+      await establish();
+    } catch (error) {
+      await closeFunction();
+      throw error;
+    }
 
     return {
       closeFunction,

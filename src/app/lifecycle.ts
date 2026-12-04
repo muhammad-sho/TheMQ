@@ -1,4 +1,5 @@
 import type { AppConfig } from "../config/schema.js";
+import { ApiError } from "../api/errors.js";
 import type { BrokerService } from "../broker/broker.js";
 import type { Logger } from "../infrastructure/logging/logger.js";
 import { buildSystem, type BuiltSystem } from "./build-app.js";
@@ -16,8 +17,14 @@ export async function recoverOrphanedLeases(
   const queues = await broker.knownQueues();
   let recovered = 0;
   for (const queue of queues) {
-    const { requeued } = await broker.requeueOrphanedLeases(queue);
-    recovered += requeued;
+    try {
+      const { requeued } = await broker.requeueOrphanedLeases(queue);
+      recovered += requeued;
+    } catch (err) {
+      // A queue can disappear while recovery pages through its members.
+      if (err instanceof ApiError && err.code === "NOT_FOUND") continue;
+      throw err;
+    }
   }
   if (recovered > 0) {
     logger.info({ event: "orphans-recovered", requeued: recovered }, "Recovered orphaned leases");
@@ -45,13 +52,13 @@ export async function run(config: AppConfig): Promise<void> {
   });
 
   try {
+    // No consumer can be live yet: recover orphans before serving.
+    await recoverOrphanedLeases(broker, logger);
     await system.fastifyApp.listen({ host: config.apiHost, port: config.apiPort });
     logger.info(
       { event: "api-listening", host: config.apiHost, port: config.apiPort },
       "TheMQ API listening",
     );
-    // No consumer can be live yet: recover orphans before serving.
-    await recoverOrphanedLeases(broker, logger);
     system.sweeper.start();
     logger.info({ event: "started" }, "TheMQ started");
 

@@ -1,6 +1,10 @@
 import { timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
-import fastify, { type FastifyInstance, type FastifyTypeProviderDefault } from "fastify";
+import fastify, {
+  LogController,
+  type FastifyInstance,
+  type FastifyTypeProviderDefault,
+} from "fastify";
 import helmet from "@fastify/helmet";
 import rateLimit from "@fastify/rate-limit";
 import websocket from "@fastify/websocket";
@@ -50,8 +54,8 @@ function isAuthorized(
   if (typeof header !== "string" || config.apiToken === undefined) return false;
   const [scheme, token] = header.split(" ", 2);
   if (scheme?.toLowerCase() !== "bearer" || !token) return false;
-  const expected = Buffer.from(`Bearer ${config.apiToken}`);
-  const actual = Buffer.from(header);
+  const expected = Buffer.from(config.apiToken);
+  const actual = Buffer.from(token);
   return expected.length === actual.length && timingSafeEqual(expected, actual);
 }
 
@@ -71,7 +75,7 @@ export async function buildApp(services: ApiServices): Promise<AppInstance> {
     requestTimeout: 30_000,
     // No per-request access logs: at thousands of rps they cost ~35%
     // throughput and flood disks. Errors and lifecycle events still log.
-    disableRequestLogging: true,
+    logController: new LogController({ disableRequestLogging: true }),
   });
 
   await app.register(helmet);

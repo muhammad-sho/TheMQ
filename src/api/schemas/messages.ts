@@ -35,7 +35,7 @@ export const publishMessageSchema = z
   .strict();
 
 /** Optional match inside a dependency queue's message `data`. */
-export const waitForQueuesMatchSchema = z
+const waitForQueuesMatchSchema = z
   .object({
     /** JSON key inside `Q.data`; top-level key or JSON path. Not message id. */
     key: z.string(),
@@ -116,9 +116,7 @@ export const ackBodySchema = z
     /** Execution that must never be cancelled (e.g. the settling caller). */
     exceptExecutionId: z.string().min(1).max(200).optional(),
   })
-  // Ack previously ignored the body; keep accepting legacy extras such
-  // as `consumerId` while still validating `cancelHolder`.
-  .passthrough();
+  .strict();
 
 /** Change/reset a waiting message's TTL (ms from now; 0 = immediately available). */
 export const setTtlSchema = z

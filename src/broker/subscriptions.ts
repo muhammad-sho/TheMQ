@@ -355,9 +355,10 @@ export class SubscriptionManager {
       try {
         // Persistent deliveries never expire: held until acked,
         // requeued, or disconnected (RabbitMQ manual-ack semantics).
+        const count = Math.max(1, subscriber.prefetch - deliveredTotal);
         result = await this.broker.consume(subscriber.queue, {
           consumerId: subscriber.consumerId,
-          count: subscriber.prefetch,
+          count,
           prefetch: subscriber.prefetch,
           noExpiry: true,
           ...(subscriber.waitForQueues.length > 0
@@ -394,9 +395,7 @@ export class SubscriptionManager {
         }
       }
       deliveredTotal += result.messages.length;
-      if (result.messages.length < subscriber.prefetch || deliveredTotal >= subscriber.prefetch) {
-        return;
-      }
+      if (deliveredTotal >= subscriber.prefetch) return;
     }
   }
 }

@@ -113,7 +113,7 @@ const CONNECTION_MESSAGE_PATTERNS = [
 ];
 
 /** True when the error means Redis could not be reached. */
-export function isConnectionError(err: unknown): boolean {
+function isConnectionError(err: unknown): boolean {
   if (err instanceof ApiError) return err.code === "SERVICE_UNAVAILABLE";
   if (typeof err !== "object" || err === null) return false;
   const record = err as { name?: unknown; code?: unknown; message?: unknown };

@@ -23,7 +23,7 @@ const HELLO_TIMEOUT_MS = 10_000;
 const HEARTBEAT_INTERVAL_MS = 30_000;
 /** Max client frames queued behind slow processing before the socket is closed. */
 const MAX_PENDING_FRAMES = 100;
-export const SUBSCRIBE_CLOSE_RATE_LIMITED = 1008;
+const SUBSCRIBE_CLOSE_RATE_LIMITED = 1008;
 
 interface ServerFrame {
   type: string;
@@ -451,9 +451,23 @@ export function registerSubscribeRoutes(app: AppInstance, services: ApiServices)
           ...(parsed.data.ttlMs !== undefined ? { ttlMs: parsed.data.ttlMs } : {}),
         };
         try {
-          // `holder` is an internal settlement detail, not protocol data.
-          const { holder: _holder, ...requeued } = await broker.requeue(queue, id, extras);
-          void sendFrame({ type: "requeued", ...requeued });
+          // `holder` is internal settlement detail, not protocol data.
+          const { holder, ...requeued } = await broker.requeue(queue, id, extras);
+          const cancelSignaled =
+            parsed.data.cancelHolder === true
+              ? subscriptions.notifyCancel(
+                  queue,
+                  holder,
+                  id,
+                  requeued.deliveries,
+                  parsed.data.exceptExecutionId,
+                )
+              : false;
+          void sendFrame({
+            type: "requeued",
+            ...requeued,
+            ...(parsed.data.cancelHolder === true ? { cancelSignaled } : {}),
+          });
         } catch (err) {
           if (err instanceof ApiError) {
             void sendFrame(errorFrame(err.code, err.message, id));

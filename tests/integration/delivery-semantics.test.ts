@@ -70,6 +70,20 @@ describe("delivery semantics hardening", () => {
     expect(released.messages[0]?.dependencyTimedOut).toBe(true);
   });
 
+  it("notifies dependents when consume promotes a delayed message", async () => {
+    const changes: string[] = [];
+    const off = system.broker.onChange((queue) => changes.push(queue));
+    try {
+      await system.broker.publish("q", { v: 1 }, { id: "delayed", ttlMs: 50 });
+      changes.length = 0;
+      await new Promise((resolve) => setTimeout(resolve, 75));
+      await system.broker.consume("q", { consumerId: "c1", count: 1 });
+      expect(changes).toContain("q");
+    } finally {
+      off();
+    }
+  });
+
   it("moves exhausted messages to a dead-letter queue", async () => {
     // build a separate system with caps
     await closeTestBroker(system);

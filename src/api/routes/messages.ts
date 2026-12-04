@@ -37,6 +37,9 @@ export function registerMessageRoutes(app: AppInstance, services: ApiServices): 
         : {}),
       ...(input.prefetch !== undefined ? { prefetch: input.prefetch } : {}),
       ...(input.waitForQueues !== undefined ? { waitForQueues: input.waitForQueues } : {}),
+      ...(input.waitForQueuesTimeoutMs !== undefined
+        ? { waitForQueuesTimeoutMs: input.waitForQueuesTimeoutMs }
+        : {}),
     });
   });
 

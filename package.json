@@ -1,6 +1,6 @@
 {
   "name": "themq",
-  "version": "3.8.0",
+  "version": "3.8.1",
   "description": "TheMQ — a lightweight, Redis-backed queue/consumer message broker with message delete and TTL reset.",
   "main": "dist/index.js",
   "type": "module",
@@ -46,6 +46,7 @@
     "zod": "^4.6.5"
   },
   "devDependencies": {
+    "@eslint/js": "^9.39.5",
     "@types/node": "^26.6.2",
     "@types/ws": "^8.18.1",
     "eslint": "^9.39.5",

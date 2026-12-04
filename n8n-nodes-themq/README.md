@@ -122,9 +122,9 @@ the limit when your workflow can safely run in parallel.
 Use this when several queues can hold the same message ID but only one queue
 should process it at a time.
 
-Set **Wait for Queues** (one option) → **Queues** to one or more
-comma-separated queue names. The TheMQ broker checks those queues before it
-hands the message to the trigger. **Match Pattern** chooses what counts as
+Set **Wait for Queues** to one or more comma-separated queue names. The
+TheMQ broker checks those queues before it hands the message to the trigger.
+**Match Key** / **Match Value** / **Match Value From** choose what counts as
 pending (see below).
 
 - If the ID is **missing** or **acknowledged** there, the message is delivered
@@ -141,24 +141,24 @@ holds back newer messages in that same queue until it can be delivered. Do not
 list the trigger's own queue, and do not make two triggers wait on each other
 — that deadlocks both.
 
-**Match Pattern.** `Same Message ID` (default) holds while `Q` has a
-pending message with the same id. `Message Data` uses sub-options
-**Match Key** + **Match Value** or **Match Value From** (not separate
-top-level options):
+**Matching.** With empty **Match Key**, `Q` holds the message while it
+has a pending copy with the same id. With **Match Key** set, `Q` holds
+while any pending message's `data` key/path equals **Match Value**:
 
 - **Match Key** — arbitrary JSON key inside `Q.data`, not message id;
   top-level key or JSON path.
 - **Match Value** — any literal JSON (string, number, boolean, `null`,
-  object, array); no value hardcoded. Mutually exclusive with **Match
-  Value From**.
+  object, array). Mutually exclusive with **Match Value From**.
 - **Match Value From** — derive value from the source message, e.g. `id`
   or `data.<key>`. Mutually exclusive with **Match Value**.
+- **Wait for Queues Timeout (Ms)** — release a stuck gate after this many
+  milliseconds; `0` waits forever.
 
-When Message Data is selected, the node sends `waitForQueues` object
-entries `{queue, match:{key, value}}` / `{queue, match:{key, valueFrom}}`;
-comma-separated queue names otherwise. Source id/data unchanged. `Wait for
-Queues` timeout, FIFO, self-queue rejection, ack/delete-not-delivered,
-`laterMessageNode`, message id, `onConflict` unaffected.
+With a match key, the node sends `waitForQueues` object entries
+`{queue, match:{key, value}}` / `{queue, match:{key, valueFrom}}`;
+otherwise comma-separated queue names. Source id/data unchanged. FIFO,
+self-queue rejection, `laterMessageNode`, message id, `onConflict`,
+and `dependencyTimedOut` output are preserved.
 
 This option requires a TheMQ server with dependency-gate support
 (**3.4.0+**).

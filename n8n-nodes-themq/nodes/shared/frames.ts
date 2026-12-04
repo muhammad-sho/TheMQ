@@ -14,7 +14,7 @@ export function frameString(value: unknown): string {
   return typeof value === "string" ? value : "";
 }
 
-export function frameText(raw: WebSocket.RawData): string {
+function frameText(raw: WebSocket.RawData): string {
   if (typeof raw === "string") return raw;
   if (Array.isArray(raw)) return Buffer.concat(raw).toString("utf8");
   if (raw instanceof ArrayBuffer) return Buffer.from(raw).toString("utf8");

@@ -27,6 +27,36 @@ describe("broker HTTP API", () => {
     expect(ready.status).toBe(200);
   });
 
+  it("honors waitForQueuesTimeoutMs on the REST consume route", async () => {
+    for (const queue of ["primary", "blocker"]) {
+      await fetch(`${base}/queues/${queue}`, { method: "PUT" });
+    }
+    await fetch(`${base}/queues/primary/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id: "shared", data: {} }),
+    });
+    await fetch(`${base}/queues/blocker/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id: "shared", data: {} }),
+    });
+    const consume = () =>
+      fetch(`${base}/queues/primary/consume`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          consumerId: "c1",
+          waitForQueues: ["blocker"],
+          waitForQueuesTimeoutMs: 100,
+        }),
+      }).then((response) => response.json() as Promise<{ messages: Array<{ id: string }> }>);
+
+    expect((await consume()).messages).toEqual([]);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect((await consume()).messages.map((message) => message.id)).toEqual(["shared"]);
+  });
+
   it("publishes {id, data} messages and consumes them", async () => {
     let res = await fetch(`${base}/queues/hello`, { method: "PUT" });
     expect(res.status).toBe(200);
@@ -191,7 +221,7 @@ describe("broker HTTP API", () => {
     res = await fetch(`${base}/queues/sk/messages/msg_sk/ack`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ consumerId: "worker-1" }),
+      body: JSON.stringify({}),
     });
     expect(res.status).toBe(200);
 

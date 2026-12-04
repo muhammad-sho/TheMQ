@@ -7,7 +7,7 @@
  */
 
 /** Arbitrary JSON message body supplied by the producing application. */
-export type JsonPrimitive = string | number | boolean | null;
+type JsonPrimitive = string | number | boolean | null;
 export type Json = JsonPrimitive | Json[] | { [key: string]: Json };
 
 /** Where a message currently sits from a consumer's point of view. */
@@ -96,16 +96,13 @@ export interface QueueSummary {
 }
 
 /** Stable TheMQ error codes (public API contract). */
-export const THEMQ_ERROR_CODES = [
-  "VALIDATION_ERROR",
-  "UNAUTHENTICATED",
-  "NOT_FOUND",
-  "CONFLICT",
-  "SERVICE_UNAVAILABLE",
-  "INTERNAL_ERROR",
-] as const;
-
-export type TheMQErrorCode = (typeof THEMQ_ERROR_CODES)[number];
+export type TheMQErrorCode =
+  | "VALIDATION_ERROR"
+  | "UNAUTHENTICATED"
+  | "NOT_FOUND"
+  | "CONFLICT"
+  | "SERVICE_UNAVAILABLE"
+  | "INTERNAL_ERROR";
 
 /**
  * Public broker limits. Enforced per call by API validation and clamped
@@ -121,7 +118,7 @@ export const TTL_MAX_MS = 2_592_000_000;
 export const WAIT_FOR_QUEUES_MAX = 20;
 
 /** Optional dynamic match inside a dependency queue's message `data`. */
-export interface WaitForQueuesMatch {
+interface WaitForQueuesMatch {
   /** JSON key inside `Q.data`; top-level key or JSON path. Not message id. */
   key: string;
   /** Value to match (any JSON). Mutually exclusive with `valueFrom`. */

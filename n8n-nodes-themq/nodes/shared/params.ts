@@ -12,7 +12,7 @@ export function strParam(value: NodeParameterValueType | object, fallback = ""):
 }
 
 export function numParam(value: NodeParameterValueType | object, fallback: number): number {
-  return typeof value === "number" ? value : fallback;
+  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
 }
 
 export function boolParam(value: NodeParameterValueType | object, fallback = false): boolean {

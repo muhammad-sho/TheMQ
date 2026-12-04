@@ -135,6 +135,15 @@ describe("broker routes (mocked service, no Redis)", () => {
     expect(res.json()).toMatchObject({ error: { code: "UNAUTHENTICATED" } });
   });
 
+  it("accepts a case-insensitive Bearer scheme", async () => {
+    const res = await app.inject({
+      method: "GET",
+      url: "/queues",
+      headers: { authorization: `bEaReR ${TOKEN}` },
+    });
+    expect(res.statusCode).toBe(200);
+  });
+
   it("declares, lists, inspects, and deletes queues", async () => {
     let res = await app.inject({ method: "PUT", url: "/queues/orders", headers: auth });
     expect(res.statusCode).toBe(200);

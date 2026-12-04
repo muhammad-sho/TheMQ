@@ -42,9 +42,26 @@ function asRecord(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
 }
 
-/** Scan one execution for `messageId` anywhere in its run data. */
-function executionHasMessage(execution: unknown, messageId: string): boolean {
+function itemMatchesMessage(
+  json: Record<string, unknown>,
+  messageId: string,
+  queue: string,
+): boolean {
+  if (json["queue"] !== queue) return false;
+  return json["messageId"] === messageId || json["id"] === messageId;
+}
+
+/** Scan a TheMQ trigger output for `messageId` on `queue`, in one workflow. */
+function executionHasMessage(
+  execution: unknown,
+  messageId: string,
+  queue: string,
+  workflowId: string | null,
+): boolean {
   const executionRecord = asRecord(execution);
+  const executionWorkflowId =
+    executionRecord.workflowId ?? asRecord(executionRecord.workflowData).id;
+  if (workflowId !== null && executionWorkflowId !== workflowId) return false;
   const data = asRecord(executionRecord.data);
   const resultData = asRecord(data.resultData ?? executionRecord.resultData);
   const runData = resultData.runData ?? executionRecord.runData;
@@ -60,12 +77,9 @@ function executionHasMessage(execution: unknown, messageId: string): boolean {
         for (const item of branch) {
           const json = asRecord(asRecord(item).json);
           const nestedJson = asRecord(json.json);
-          if (json["messageId"] === messageId || nestedJson["messageId"] === messageId) return true;
-          // `json` itself can be a serialized object on some n8n versions.
-          if (asRecord(json["json"])["messageId"] === messageId) return true;
-          // Trigger outputs sometimes nest id under `id`.
-          if (json["id"] === messageId && json["queue"] !== undefined) return true;
-          if (nestedJson["id"] === messageId && nestedJson["queue"] !== undefined) return true;
+          if (typeof json["triggerNode"] === "string" && json["triggerNode"] !== key) continue;
+          if (itemMatchesMessage(json, messageId, queue)) return true;
+          if (itemMatchesMessage(nestedJson, messageId, queue)) return true;
         }
       }
     }
@@ -77,18 +91,12 @@ async function listExecutions(
   context: IExecuteFunctions,
   baseURL: string,
   query: Record<string, unknown>,
-  reveal: boolean,
 ): Promise<unknown> {
   return context.helpers.requestWithAuthentication.call(context, "n8nApi", {
     method: "GET",
     baseURL,
     url: "/executions",
-    qs: {
-      ...query,
-      includeData: "true",
-      ignoreDataSizeLimit: "true",
-      ...(reveal ? { redactExecutionData: "false" } : {}),
-    },
+    qs: { ...query, includeData: "true" },
     json: true,
   });
 }
@@ -99,18 +107,15 @@ async function findExecutionForMessage(
   baseURL: string,
   messageId: string,
   selfExecutionId: string | undefined,
+  queue: string,
+  workflowId: string | null,
 ): Promise<string | undefined> {
   for (let attempt = 0; attempt < 3; attempt += 1) {
     for (const status of ["running", "waiting"]) {
       let cursor = "";
       for (let page = 0; page < 5; page += 1) {
         const query = { status, limit: 100, ...(cursor === "" ? {} : { cursor }) };
-        let response: unknown;
-        try {
-          response = await listExecutions(context, baseURL, query, true);
-        } catch {
-          response = await listExecutions(context, baseURL, query, false);
-        }
+        const response = await listExecutions(context, baseURL, query);
         const body = asRecord(response);
         const items = Array.isArray(body["data"]) ? body["data"] : [];
         for (const execution of items) {
@@ -120,7 +125,7 @@ async function findExecutionForMessage(
             typeof rawId === "string" || typeof rawId === "number" ? String(rawId) : undefined;
           if (id === undefined) continue;
           if (id === selfExecutionId) continue; // never cancel THIS execution
-          if (executionHasMessage(execution, messageId)) return id;
+          if (executionHasMessage(execution, messageId, queue, workflowId)) return id;
         }
         const next = body["nextCursor"];
         cursor = typeof next === "string" ? next : "";
@@ -371,7 +376,7 @@ export class TheMq implements INodeType {
     const operation = strParam(this.getNodeParameter("operation", 0));
 
     for (let i = 0; i < items.length; i++) {
-      const queue = strParam(this.getNodeParameter("queue", i, ""));
+      const queue = strParam(this.getNodeParameter("queue", i, "")).trim();
       const messageId = strParam(this.getNodeParameter("messageId", i, "")).trim();
       try {
         if (queue === "") {
@@ -384,7 +389,10 @@ export class TheMq implements INodeType {
         }
         if (operation === "publish") {
           const data = parseMessageData(this, this.getNodeParameter("messageData", i), i);
-          const ttlMs = numParam(this.getNodeParameter("ttlMs", i, 0), 0);
+          const ttlMs = Math.min(
+            Math.max(Math.floor(numParam(this.getNodeParameter("ttlMs", i, 0), 0)), 0),
+            2_592_000_000,
+          );
           const upsert = boolParam(this.getNodeParameter("upsert", i, false));
           const onConflict = strParam(this.getNodeParameter("onConflict", i, "error"), "error");
           const response = await publishMessage(
@@ -413,7 +421,14 @@ export class TheMq implements INodeType {
           // Resolve a waiting trigger fast (best-effort: the HTTP
           // acknowledgement above already settled).
           try {
-            void this.sendResponse({ ...items[i]?.json, acked: true });
+            await Promise.resolve(
+              this.sendResponse({
+                ...(items[i]?.json ?? {}),
+                queue,
+                messageId,
+                acked: true,
+              }),
+            ).catch(() => undefined);
           } catch {
             // ignore — standalone acknowledgement already succeeded
           }
@@ -431,7 +446,9 @@ export class TheMq implements INodeType {
           // given": the requeue fallback uses this to promote a delayed
           // message via the TTL endpoint.
           const delayMs =
-            typeof options.ttlMs === "number" && options.ttlMs >= 0
+            typeof options.ttlMs === "number" &&
+            Number.isFinite(options.ttlMs) &&
+            options.ttlMs >= 0
               ? Math.floor(options.ttlMs)
               : undefined;
           const requeueBody = buildRequeueBody(replacement, hasReplacement, delayMs);
@@ -553,7 +570,9 @@ export class TheMq implements INodeType {
                 );
                 const holder = asRecord(current["holder"]);
                 savedExecutionId =
-                  typeof holder["executionId"] === "string" ? holder["executionId"] : "";
+                  holder["connected"] === true && typeof holder["executionId"] === "string"
+                    ? holder["executionId"]
+                    : "";
               } catch (err) {
                 if (apiCodeOf(err) !== "NOT_FOUND") throw err;
               }
@@ -566,6 +585,8 @@ export class TheMq implements INodeType {
                   n8nApiBase,
                   messageId,
                   selfExecutionId,
+                  queue,
+                  this.getWorkflow?.().id ?? null,
                 );
               }
               if (holderExecutionId === undefined) {
@@ -578,8 +599,9 @@ export class TheMq implements INodeType {
               }
 
               // Settle the message; never cancel this workflow.
-              let settledOutcome: string | null =
+              let settledOutcome: "acked" | "requeued" | "deleted" | null =
                 processingAction === "cancel_ack" ? "acked" : "requeued";
+              let messageRemoved = processingAction === "cancel_ack";
               try {
                 if (processingAction === "cancel_ack") {
                   await request.call(
@@ -603,16 +625,23 @@ export class TheMq implements INodeType {
                 if (settleCode === "NOT_FOUND") {
                   if (notExistAction === "error") throw settleError;
                   settledOutcome = null; // already gone; nothing to settle
-                } else if (settleCode === "CONFLICT") {
-                  // The holder vanished; message is waiting again. Delete it.
+                  messageRemoved = false;
+                } else if (settleCode === "CONFLICT" && processingAction === "cancel_ack") {
+                  // The lease vanished; remove the waiting message instead.
                   await request
                     .call(this, "DELETE", messagePath(queue, messageId), undefined, {
                       ...requestContext,
                       operation: "delete",
                     })
                     .catch((err: unknown) => {
-                      if (apiCodeOf(err) !== "NOT_FOUND") throw err;
+                      if (apiCodeOf(err) === "NOT_FOUND") messageRemoved = false;
+                      else throw err;
                     });
+                  settledOutcome = messageRemoved ? "deleted" : null;
+                } else if (settleCode === "CONFLICT" && processingAction === "cancel_requeue") {
+                  // A concurrent requeue already put it back; never delete it.
+                  settledOutcome = null;
+                  messageRemoved = false;
                 } else {
                   throw settleError;
                 }
@@ -624,7 +653,7 @@ export class TheMq implements INodeType {
                 json: {
                   queue,
                   messageId,
-                  deleted: true,
+                  deleted: messageRemoved,
                   settled: settledOutcome,
                   currentWorkflowCancelled: false,
                   holderExecutionId,
@@ -872,11 +901,12 @@ async function request(
   body: Record<string, unknown> | undefined,
   context: RequestContext,
 ): Promise<IDataObject> {
-  const credentials = (await this.getCredentials("theMqApi")) as unknown as {
-    baseUrl?: string;
-  };
-  const baseUrl = normalizeBaseUrl(credentials.baseUrl ?? "");
+  let baseUrl = "";
   try {
+    const credentials = (await this.getCredentials("theMqApi")) as unknown as {
+      baseUrl?: string;
+    };
+    baseUrl = normalizeBaseUrl((credentials.baseUrl ?? "").trim());
     return toDataObject(
       await this.helpers.requestWithAuthentication.call(this, "theMqApi", {
         method,

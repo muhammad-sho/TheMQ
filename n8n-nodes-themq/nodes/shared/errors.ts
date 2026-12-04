@@ -18,7 +18,9 @@ export function apiCodeOf(error: unknown): string | undefined {
 
 /** Permanent connection failures (bad credentials, gone queue): surface, don't loop. */
 export function isFatalConnectionError(error: unknown): boolean {
-  return /401|unauthorized|NOT_FOUND/i.test(errorMessage(error));
+  return /401|unauthorized|unauthenticated|protocol_error|NOT_FOUND|\b4400\b|\b4404\b|\b4410\b/i.test(
+    errorMessage(error),
+  );
 }
 
 /** A message the broker failed to settle because it is already gone. */

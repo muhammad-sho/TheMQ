@@ -45,7 +45,23 @@ function context(params, behavior = {}) {
                     data: {
                       resultData: {
                         runData: {
-                          "TheMQ Trigger": [{ data: { main: [[{ json: { messageId: "msg" } }]] } }],
+                          "TheMQ Trigger": [
+                            {
+                              data: {
+                                main: [
+                                  [
+                                    {
+                                      json: {
+                                        messageId: "msg",
+                                        queue: "q",
+                                        triggerNode: "TheMQ Trigger",
+                                      },
+                                    },
+                                  ],
+                                ],
+                              },
+                            },
+                          ],
                         },
                       },
                     },
@@ -177,6 +193,23 @@ test("cancel_requeue requeues and stops the holding execution", async () => {
   assert.deepEqual(requeue.body, {});
 });
 
+test("cancel_requeue does not delete a concurrently requeued message", async () => {
+  const ctx = context(
+    { ...base, processingAction: "cancel_requeue" },
+    { conflict: true, settleConflict: true },
+  );
+
+  const result = await new TheMq().execute.call(ctx);
+
+  assert.equal(result[0][0].json.deleted, false);
+  assert.equal(result[0][0].json.settled, null);
+  assert.equal(
+    ctx.calls.filter((call) => call.method === "DELETE" && call.url === "/queues/q/messages/msg")
+      .length,
+    1,
+  );
+});
+
 test("cancel options require an n8n API credential on the Delete node", async () => {
   const ctx = context(
     { ...base, processingAction: "cancel_ack" },
@@ -247,7 +280,7 @@ test("cancel options delete the message when the lease vanished first", async ()
   const result = await new TheMq().execute.call(ctx);
 
   assert.equal(result[0][0].json.deleted, true);
-  assert.equal(result[0][0].json.settled, "acked");
+  assert.equal(result[0][0].json.settled, "deleted");
   assert.ok(
     ctx.calls.some((call) => call.method === "DELETE" && call.url === "/queues/q/messages/msg"),
   );

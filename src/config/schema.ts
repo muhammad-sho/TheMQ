@@ -7,15 +7,7 @@ import {
   WAIT_FOR_QUEUES_TIMEOUT_MAX_MS,
 } from "../broker/types.js";
 
-export const logLevelSchema = z.enum([
-  "fatal",
-  "error",
-  "warn",
-  "info",
-  "debug",
-  "trace",
-  "silent",
-]);
+const logLevelSchema = z.enum(["fatal", "error", "warn", "info", "debug", "trace", "silent"]);
 export type LogLevel = z.infer<typeof logLevelSchema>;
 
 /** Queue name rules shared by configuration and the public API. */
@@ -72,7 +64,7 @@ export const configSchema = z
     maxConsumeCount: z.number().int().min(1).max(CONSUME_COUNT_MAX),
     sweeperIntervalMs: z.number().int().min(100).max(60_000),
     maxMessageBytes: z.number().int().min(1024).max(100_000_000),
-    /** Max waiting messages (ready + delayed) per queue; 0 = unlimited. */
+    /** Max waiting + unacked messages per queue; 0 = unlimited. */
     maxQueueLength: z.number().int().min(0).max(100_000_000),
     /**
      * Delivery attempts before a failed message goes to the dead-letter
