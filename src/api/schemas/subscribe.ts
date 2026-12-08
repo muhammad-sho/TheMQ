@@ -6,7 +6,7 @@ import {
   WAIT_FOR_QUEUES_TIMEOUT_MIN_MS,
 } from "../../broker/types.js";
 import { consumerIdSchema, messageIdSchema } from "./common.js";
-import { requeueBodySchema, waitForQueuesEntrySchema } from "./messages.js";
+import { ackBodySchema, requeueBodySchema, waitForQueuesEntrySchema } from "./messages.js";
 
 /** First frame a persistent consumer must send after connecting. */
 export const helloSchema = z
@@ -25,8 +25,11 @@ export const helloSchema = z
     waitForQueuesTimeoutMs: z
       .number()
       .int()
-      .min(WAIT_FOR_QUEUES_TIMEOUT_MIN_MS)
+      .min(0)
       .max(WAIT_FOR_QUEUES_TIMEOUT_MAX_MS)
+      .refine((value) => value === 0 || value >= WAIT_FOR_QUEUES_TIMEOUT_MIN_MS, {
+        message: `must be 0 or at least ${String(WAIT_FOR_QUEUES_TIMEOUT_MIN_MS)}.`,
+      })
       .optional(),
     /**
      * Consumer can stop the workflow processing a message when asked.
@@ -36,9 +39,9 @@ export const helloSchema = z
   })
   .strict();
 
-/** Ack frame: action + a valid message id. */
-export const ackFrameSchema = z
-  .object({
+/** Ack frame: action + id + optional holder cancellation, like HTTP ack. */
+export const ackFrameSchema = ackBodySchema
+  .extend({
     action: z.literal("ack"),
     id: messageIdSchema,
   })

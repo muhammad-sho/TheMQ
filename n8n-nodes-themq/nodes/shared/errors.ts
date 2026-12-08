@@ -1,12 +1,39 @@
+const THE_MQ_ERROR_CODES = new Set([
+  "VALIDATION_ERROR",
+  "UNAUTHENTICATED",
+  "NOT_FOUND",
+  "CONFLICT",
+  "SERVICE_UNAVAILABLE",
+  "INTERNAL_ERROR",
+]);
+
 export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
 /** TheMQ error code from a formatted node error (undefined = transport/unknown). */
 export function apiCodeOf(error: unknown): string | undefined {
+  if (typeof error === "object" && error !== null) {
+    const record = error as {
+      code?: unknown;
+      httpCode?: unknown;
+      response?: { data?: { error?: { code?: unknown } } };
+      cause?: unknown;
+    };
+    if (typeof record.code === "string" && THE_MQ_ERROR_CODES.has(record.code)) return record.code;
+    const responseCode = record.response?.data?.error?.code;
+    if (typeof responseCode === "string" && THE_MQ_ERROR_CODES.has(responseCode))
+      return responseCode;
+    if (record.cause !== undefined && record.cause !== error) {
+      const causeCode = apiCodeOf(record.cause);
+      if (causeCode !== undefined) return causeCode;
+    }
+    if (record.httpCode === "404" || record.httpCode === 404) return "NOT_FOUND";
+    if (record.httpCode === "409" || record.httpCode === 409) return "CONFLICT";
+  }
   const message = errorMessage(error);
   const named = /TheMQ ([A-Z_]+):/.exec(message)?.[1];
-  if (named !== undefined && named !== "HTTP") return named;
+  if (named !== undefined && named !== "HTTP" && THE_MQ_ERROR_CODES.has(named)) return named;
   // n8n versions differ in how much of the API body survives on the
   // error object; when only the status text remains ("TheMQ HTTP 404:
   // ..."), map the status back to its stable code.
@@ -18,7 +45,7 @@ export function apiCodeOf(error: unknown): string | undefined {
 
 /** Permanent connection failures (bad credentials, gone queue): surface, don't loop. */
 export function isFatalConnectionError(error: unknown): boolean {
-  return /401|unauthorized|unauthenticated|protocol_error|NOT_FOUND|\b4400\b|\b4404\b|\b4410\b/i.test(
+  return /unauthorized|unauthenticated|protocol_error|NOT_FOUND|Unexpected server response:\s*401|\bcode 4400\b|\bcode 4404\b|\bcode 4410\b/i.test(
     errorMessage(error),
   );
 }

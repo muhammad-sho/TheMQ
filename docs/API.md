@@ -80,7 +80,7 @@ so clients can detect support instead of probing errors:
 ```json
 {
   "service": "themq",
-  "version": "3.8.1",
+  "version": "3.8.2",
   "capabilities": {
     "waitForQueues": true,
     "waitForQueuesMatch": true,
@@ -168,7 +168,7 @@ upserted: false, skipped: false, deliveryCount: 0}`.
   `createdAt`, and `deliveryCount`. Nothing is changed: no counters move,
   the ready position stays, and any lease stays intact (its holder can
   still ack). Use this when a conflict is an expected state, not an error.
-- Payloads over `MAX_MESSAGE_BYTES` → `400`.
+- Payloads over `MAX_MESSAGE_BYTES` → `413`.
 - When `MAX_QUEUE_LENGTH` is set, a new id published into a full queue
   → `503 SERVICE_UNAVAILABLE` (retryable); upserting an existing id is
   still allowed.
@@ -331,7 +331,8 @@ messages per consumer through the same atomic path as HTTP consume.
 
 ```bash
 curl -s -X POST localhost:3000/queues/orders/messages/msg_123/execution \
-  -H "content-type: application/json" -d '{"executionId":"123"}'
+  -H "Authorization: Bearer $TOKEN" -H "content-type: application/json" \
+  -d '{"executionId":"123"}'
 ```
 
 Only a `unacked` message accepts this. It stores `executionId` on the held

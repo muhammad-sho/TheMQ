@@ -85,6 +85,10 @@ describe("broker schemas", () => {
     ).toBe(true);
     expect(consumeSchema.safeParse({ waitForQueuesTimeoutMs: 1 }).success).toBe(false);
     expect(consumeSchema.safeParse({ waitForQueuesTimeoutMs: -1 }).success).toBe(false);
+    expect(consumeSchema.safeParse({ waitForQueuesTimeoutMs: 0 }).success).toBe(true);
+    expect(helloSchema.safeParse({ action: "hello", waitForQueuesTimeoutMs: 0 }).success).toBe(
+      true,
+    );
     expect(helloSchema.safeParse({ action: "hello", waitForQueuesTimeoutMs: 60_000 }).success).toBe(
       true,
     );

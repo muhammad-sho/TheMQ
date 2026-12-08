@@ -13,7 +13,7 @@ No token is committed. Unset/empty `API_TOKEN` → TheMQ generates a
 serves with it. Fetch it:
 
 ```bash
-docker compose exec themq-redis redis-cli GET themq:auth:api-token
+docker compose exec redis redis-cli GET ${REDIS_KEY_PREFIX:-themq}:auth:api-token
 ```
 
 Or pin one (≥16 chars):

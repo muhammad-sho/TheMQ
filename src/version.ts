@@ -2,7 +2,7 @@
  * Server version advertised by `/capabilities` and the liveness probe.
  * Keep in sync with package.json when releasing.
  */
-export const SERVER_VERSION = "3.8.1";
+export const SERVER_VERSION = "3.8.2";
 
 /** Machine-readable feature set, so clients never have to sniff errors. */
 export const CAPABILITIES = {

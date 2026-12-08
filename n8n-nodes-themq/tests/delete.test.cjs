@@ -54,6 +54,7 @@ function context(params, behavior = {}) {
                                       json: {
                                         messageId: "msg",
                                         queue: "q",
+                                        consumerId: "c1",
                                         triggerNode: "TheMQ Trigger",
                                       },
                                     },
@@ -180,6 +181,59 @@ test("cancel_ack acknowledges and stops the holding execution", async () => {
     ),
   );
   assert.ok(!ctx.calls.some((call) => call.method === "POST" && call.url.endsWith("/requeue")));
+});
+
+test("scan fallback never stops an execution that does not hold the lease", async () => {
+  const ctx = context({ ...base, processingAction: "cancel_ack" }, { conflict: true });
+  const original = ctx.helpers.requestWithAuthentication;
+  ctx.helpers.requestWithAuthentication = {
+    call: async (thisArg, credential, httpRequest) => {
+      if (
+        credential === "n8nApi" &&
+        httpRequest.method === "GET" &&
+        httpRequest.url === "/executions"
+      ) {
+        return {
+          data: [
+            {
+              id: "other-exec",
+              status: "running",
+              workflowId: "other-workflow",
+              data: {
+                resultData: {
+                  runData: {
+                    "TheMQ Trigger": [
+                      {
+                        data: {
+                          main: [
+                            [
+                              {
+                                json: {
+                                  messageId: "msg",
+                                  queue: "q",
+                                  consumerId: "someone-else",
+                                  triggerNode: "TheMQ Trigger",
+                                },
+                              },
+                            ],
+                          ],
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          ],
+          nextCursor: null,
+        };
+      }
+      return original.call(thisArg, credential, httpRequest);
+    },
+  };
+
+  await assert.rejects(() => new TheMq().execute.call(ctx), /none was found/);
+  assert.ok(!ctx.calls.some((call) => call.url === "/executions/other-exec/stop"));
 });
 
 test("cancel_requeue requeues and stops the holding execution", async () => {

@@ -394,6 +394,29 @@ describe("persistent consumers (WebSocket subscribe)", () => {
     b.ws.close();
   });
 
+  it("a stale cancel cannot cancel work leased to a reconnected consumer", async () => {
+    await declareQueue("stale-cancel");
+    const a = openConsumer(base, "stale-cancel");
+    await waitOpen(a.ws);
+    a.ws.send(JSON.stringify({ action: "hello", consumerId: "c-stale", prefetch: 5 }));
+    await a.nextFrame();
+
+    const b = openConsumer(base, "stale-cancel");
+    await waitOpen(b.ws);
+    b.ws.send(JSON.stringify({ action: "hello", consumerId: "c-stale", prefetch: 5 }));
+    await b.nextFrame();
+
+    a.ws.send(JSON.stringify({ action: "cancel" }));
+    await expect(a.nextFrame()).resolves.toMatchObject({ type: "cancelled", requeued: 0 });
+    await a.closed;
+
+    const { id } = await publish("stale-cancel", { data: "safe" });
+    await expect(b.nextFrame()).resolves.toMatchObject({ type: "message", id });
+    b.ws.send(JSON.stringify({ action: "ack", id }));
+    await expect(b.nextFrame()).resolves.toMatchObject({ type: "acked", id });
+    b.ws.close();
+  });
+
   it("answers garbage before hello with an error but still accepts the hello", async () => {
     await declareQueue("strict2");
     const { ws, nextFrame } = openConsumer(base, "strict2");

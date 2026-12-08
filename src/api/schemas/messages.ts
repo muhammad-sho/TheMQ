@@ -83,8 +83,11 @@ export const consumeSchema = z
     waitForQueuesTimeoutMs: z
       .number()
       .int()
-      .min(WAIT_FOR_QUEUES_TIMEOUT_MIN_MS)
+      .min(0)
       .max(WAIT_FOR_QUEUES_TIMEOUT_MAX_MS)
+      .refine((value) => value === 0 || value >= WAIT_FOR_QUEUES_TIMEOUT_MIN_MS, {
+        message: `must be 0 or at least ${String(WAIT_FOR_QUEUES_TIMEOUT_MIN_MS)}.`,
+      })
       .optional(),
   })
   .strict();

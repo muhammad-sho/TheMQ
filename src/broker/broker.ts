@@ -333,7 +333,7 @@ export class BrokerService {
     this.register("themqRequeue", REQUEUE_SCRIPT, 8);
     this.register("themqDeleteMessage", DELETE_MESSAGE_SCRIPT, 4);
     this.register("themqSetExecutionId", SET_EXECUTION_SCRIPT, 1);
-    this.register("themqSetTtl", SET_TTL_SCRIPT, 4);
+    this.register("themqSetTtl", SET_TTL_SCRIPT, 3);
     this.register("themqCancelConsumer", CANCEL_CONSUMER_SCRIPT, 8);
     this.register("themqRecoverOrphans", RECOVER_ORPHANS_SCRIPT, 8);
     this.register("themqSweep", SWEEP_SCRIPT, 7);
@@ -675,7 +675,11 @@ export class BrokerService {
   async consume(queue: string, opts: ConsumeOptions = {}): Promise<ConsumeResult> {
     const keys = queueKeys(this.options.prefix, queue);
     const consumerId = opts.consumerId ?? generateConsumerId();
-    const count = Math.min(Math.max(opts.count ?? 1, 1), this.options.maxConsumeCount);
+    const countValue = opts.count ?? 1;
+    const count = Math.min(
+      Math.max(Number.isFinite(countValue) ? Math.trunc(countValue) : 1, 1),
+      this.options.maxConsumeCount,
+    );
     // Deadline-free holds skip the lease clamp entirely (-1); finite
     // leases clamp exactly as before.
     const noExpiry = opts.noExpiry === true;
@@ -691,12 +695,21 @@ export class BrokerService {
     const prefetch =
       // Never let an invalid prefetch wedge the stored per-consumer cap
       // at zero (-1 keeps the stored value).
-      opts.prefetch === undefined || opts.prefetch < 1 ? -1 : Math.min(opts.prefetch, PREFETCH_MAX);
+      opts.prefetch === undefined || !Number.isFinite(opts.prefetch) || opts.prefetch < 1
+        ? -1
+        : Math.min(Math.trunc(opts.prefetch), PREFETCH_MAX);
     // A consumer can never depend on its own queue (that would block
     // every delivery forever). Self-queue entries are rejected at the
     // API; the broker also filters them defensively.
+    const seenDependencies = new Set<string>();
     const dependencies = (opts.waitForQueues ?? [])
       .filter((entry) => waitForQueuesEntryQueue(entry) !== queue)
+      .filter((entry) => {
+        const key = JSON.stringify(entry);
+        if (seenDependencies.has(key)) return false;
+        seenDependencies.add(key);
+        return true;
+      })
       .slice(0, WAIT_FOR_QUEUES_MAX);
     const dependencyPrefixes = dependencies.map(
       (entry) => queueKeys(this.options.prefix, waitForQueuesEntryQueue(entry)).messagePrefix,
@@ -889,11 +902,20 @@ export class BrokerService {
   }
 
   /** Record the n8n execution id processing a held message. */
-  async setExecutionId(queue: string, id: string, executionId: string): Promise<void> {
+  async setExecutionId(
+    queue: string,
+    id: string,
+    executionId: string,
+    consumerId = "",
+  ): Promise<void> {
     const keys = queueKeys(this.options.prefix, queue);
     let reply: unknown;
     try {
-      reply = await this.call("themqSetExecutionId", [messageKey(keys, id), executionId]);
+      reply = await this.call("themqSetExecutionId", [
+        messageKey(keys, id),
+        executionId,
+        consumerId,
+      ]);
     } catch (err) {
       throw classifyBackendError(err, "record execution id");
     }
@@ -941,7 +963,6 @@ export class BrokerService {
     let reply: unknown;
     try {
       reply = await this.call("themqSetTtl", [
-        keys.meta,
         keys.ready,
         keys.delayed,
         messageKey(keys, id),
@@ -964,6 +985,7 @@ export class BrokerService {
     const now = Date.now();
     let cursor = "0";
     let requeued = 0;
+    let dead = 0;
     const dlq = deadLetterKeys(this.options.prefix, this.options.deadLetterQueue);
     // Page the pending set instead of loading it whole.
     for (let page = 0; page < CANCEL_MAX_PAGES; page += 1) {
@@ -994,14 +1016,15 @@ export class BrokerService {
       const parts = asArray(reply, "cancelConsumer");
       requeued += asNumber(parts[1], "cancelConsumer");
       cursor = asString(parts[2], "cancelConsumer");
+      dead += asNumber(parts[3] ?? 0, "cancelConsumer");
       if (cursor === "0") break;
     }
     // Past the page bound, leftovers stay leased: finite-lease ones
     // still redeliver on visibility timeout, deadline-free ones are
     // recovered on restart or the next cancel — never silently dropped.
-    if (requeued > 0) this.notifyChanged(queue);
-    if (dlq !== undefined && this.options.maxDeliveryAttempts > 0) {
-      this.notifyChanged(this.options.deadLetterQueue as string);
+    if (requeued + dead > 0) this.notifyChanged(queue);
+    if (dead > 0 && this.options.deadLetterQueue !== undefined) {
+      this.notifyChanged(this.options.deadLetterQueue);
     }
     return { requeued };
   }
@@ -1017,6 +1040,7 @@ export class BrokerService {
     const now = Date.now();
     let cursor = "0";
     let requeued = 0;
+    let dead = 0;
     const dlq = deadLetterKeys(this.options.prefix, this.options.deadLetterQueue);
     for (let page = 0; page < RECOVER_MAX_PAGES; page += 1) {
       let reply: unknown;
@@ -1049,11 +1073,12 @@ export class BrokerService {
       }
       requeued += asNumber(parts[1], "recoverOrphans");
       cursor = asString(parts[2], "recoverOrphans");
+      dead += asNumber(parts[3] ?? 0, "recoverOrphans");
       if (cursor === "0") break;
     }
-    if (requeued > 0) this.notifyChanged(queue);
-    if (dlq !== undefined && this.options.maxDeliveryAttempts > 0) {
-      this.notifyChanged(this.options.deadLetterQueue as string);
+    if (requeued + dead > 0) this.notifyChanged(queue);
+    if (dead > 0 && this.options.deadLetterQueue !== undefined) {
+      this.notifyChanged(this.options.deadLetterQueue);
     }
     return { requeued };
   }

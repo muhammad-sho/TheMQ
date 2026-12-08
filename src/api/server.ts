@@ -52,8 +52,9 @@ function isAuthorized(
   if (config.authDisabled) return true;
   const header = request.headers["authorization"];
   if (typeof header !== "string" || config.apiToken === undefined) return false;
-  const [scheme, token] = header.split(" ", 2);
-  if (scheme?.toLowerCase() !== "bearer" || !token) return false;
+  const match = /^Bearer[ \t]+(.+)$/i.exec(header);
+  const token = match?.[1];
+  if (!token) return false;
   const expected = Buffer.from(config.apiToken);
   const actual = Buffer.from(token);
   return expected.length === actual.length && timingSafeEqual(expected, actual);

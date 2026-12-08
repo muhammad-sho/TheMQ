@@ -173,7 +173,11 @@ export function registerSubscribeRoutes(app: AppInstance, services: ApiServices)
      * and mid-subscribe aborts.
      */
     const dropRegistration = async (sub: SubscriberHandle): Promise<void> => {
-      subscriptions.remove(sub);
+      // Only the currently-registered connection may cancel shared leases;
+      // stale sockets must never drop a reconnected consumer.
+      const removed = subscriptions.remove(sub);
+      if (removed === "replaced") return;
+      if (removed === "absent" && subscriptions.takeCancelled(sub)) return;
       await broker.cancelConsumer(queue, sub.consumerId).catch((err: unknown) => {
         logger.warn({ err, queue, event: "cancel-failed" }, "Cancel on disconnect failed");
       });
@@ -334,6 +338,13 @@ export function registerSubscribeRoutes(app: AppInstance, services: ApiServices)
             void sendFrame({ type: "message", ...message });
           },
           cancelExecution: input.cancelExecution === true,
+          close: () => {
+            try {
+              socket.close(1000, "Cancelled");
+            } catch {
+              // ignore — socket is already gone
+            }
+          },
           notifyCancel: (messageId: string, deliveryCount: number, exceptExecutionId?: string) => {
             if (socket.readyState !== WebSocket.OPEN) {
               throw new Error("subscriber socket is not open");
@@ -417,8 +428,23 @@ export function registerSubscribeRoutes(app: AppInstance, services: ApiServices)
         }
         const id = parsed.data.id;
         try {
-          const { deliveries } = await broker.ack(queue, id);
-          void sendFrame({ type: "acked", id, deliveries });
+          const { deliveries, holder } = await broker.ack(queue, id);
+          const cancelSignaled =
+            parsed.data.cancelHolder === true
+              ? subscriptions.notifyCancel(
+                  queue,
+                  holder,
+                  id,
+                  deliveries,
+                  parsed.data.exceptExecutionId,
+                )
+              : false;
+          void sendFrame({
+            type: "acked",
+            id,
+            deliveries,
+            ...(parsed.data.cancelHolder === true ? { cancelSignaled } : {}),
+          });
         } catch (err) {
           if (err instanceof ApiError) {
             void sendFrame(errorFrame(err.code, err.message, id));
@@ -483,7 +509,12 @@ export function registerSubscribeRoutes(app: AppInstance, services: ApiServices)
       }
       if (action === "cancel") {
         try {
-          const { requeued } = await broker.cancelConsumer(queue, sub.consumerId);
+          const { requeued } = await subscriptions.cancelConsumer(
+            queue,
+            sub.consumerId,
+            false,
+            sub.token,
+          );
           await sendFrame({ type: "cancelled", requeued });
         } catch (err) {
           if (err instanceof ApiError) {

@@ -107,11 +107,16 @@ export function registerMessageRoutes(app: AppInstance, services: ApiServices): 
   app.post("/queues/:queue/messages/:id/execution", async (request) => {
     const params = parseWith(messageParamsSchema, request.params, "path parameters");
     const input = parseWith(
-      z.object({ executionId: z.string().min(1).max(200) }).strict(),
+      z
+        .object({
+          executionId: z.string().min(1).max(200),
+          consumerId: z.string().min(1).max(200).optional(),
+        })
+        .strict(),
       request.body ?? {},
       "request body",
     );
-    await broker.setExecutionId(params.queue, params.id, input.executionId);
+    await broker.setExecutionId(params.queue, params.id, input.executionId, input.consumerId ?? "");
     return { id: params.id, queue: params.queue, executionId: input.executionId };
   });
 
@@ -130,7 +135,7 @@ export function registerMessageRoutes(app: AppInstance, services: ApiServices): 
 
   app.post("/queues/:queue/consumers/:consumerId/cancel", async (request) => {
     const params = parseWith(consumerParamsSchema, request.params, "path parameters");
-    const { requeued } = await broker.cancelConsumer(params.queue, params.consumerId);
+    const { requeued } = await subscriptions.cancelConsumer(params.queue, params.consumerId);
     return { queue: params.queue, consumerId: params.consumerId, cancelled: true, requeued };
   });
 }

@@ -190,6 +190,60 @@ test("waitForQueues match key/value produces object form", async () => {
   }
 });
 
+test("waitForQueues match key/value strings remain literal", async () => {
+  const server = await startServer();
+  const emitted = [];
+  try {
+    const trigger = new TheMqTrigger();
+    const ctx = context(
+      `http://127.0.0.1:${server.port}`,
+      {
+        acknowledge: "immediately",
+        waitForQueues: "fallback",
+        waitForQueuesMatchKey: "k",
+        waitForQueuesMatchValue: "42",
+      },
+      emitted,
+      "production",
+    );
+    const response = await trigger.trigger.call(ctx);
+    await new Promise((r) => setTimeout(r, 50));
+    await response.closeFunction();
+    assert.deepEqual(server.hellos[0].waitForQueues, [
+      { queue: "fallback", match: { key: "k", value: "42" } },
+    ]);
+  } finally {
+    server.wss.close();
+  }
+});
+
+test("waitForQueues match key/value number remains numeric", async () => {
+  const server = await startServer();
+  const emitted = [];
+  try {
+    const trigger = new TheMqTrigger();
+    const ctx = context(
+      `http://127.0.0.1:${server.port}`,
+      {
+        acknowledge: "immediately",
+        waitForQueues: "fallback",
+        waitForQueuesMatchKey: "k",
+        waitForQueuesMatchValue: 42,
+      },
+      emitted,
+      "production",
+    );
+    const response = await trigger.trigger.call(ctx);
+    await new Promise((r) => setTimeout(r, 50));
+    await response.closeFunction();
+    assert.deepEqual(server.hellos[0].waitForQueues, [
+      { queue: "fallback", match: { key: "k", value: 42 } },
+    ]);
+  } finally {
+    server.wss.close();
+  }
+});
+
 test("waitForQueues match valueFrom is forwarded", async () => {
   const server = await startServer();
   const emitted = [];
@@ -250,7 +304,7 @@ test("execute runs inside the workflow, exposes executionId, and saves it to The
   const trigger = new TheMqTrigger();
   const calls = [];
   const ctx = {
-    getInputData: () => [{ json: { queue: "q", messageId: "m1", data: {} } }],
+    getInputData: () => [{ json: { queue: "q", messageId: "m1", consumerId: "cons_1", data: {} } }],
     getExecutionId: () => "exec-123",
     getWorkflow: () => ({ id: "wf1" }),
     getNode: () => ({

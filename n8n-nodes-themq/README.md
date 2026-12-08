@@ -178,7 +178,11 @@ Queue "primary"    order-42 is released once "fallback" has no order-42
   "consumerId": "cons_abc",
   "data": { "message": "hello" },
   "deliveryCount": 1,
-  "redelivered": false
+  "redelivered": false,
+  "dependencyTimedOut": false,
+  "workflowId": "workflow-id",
+  "triggerNode": "TheMQ Trigger",
+  "executionId": "execution-id"
 }
 ```
 
@@ -186,6 +190,8 @@ Queue "primary"    order-42 is released once "fallback" has no order-42
 - `consumerId` is this trigger's consumer.
 - `data` is the published payload.
 - `deliveryCount` counts deliveries; `redelivered` is `true` on retries.
+- `dependencyTimedOut` marks a `waitForQueues` timeout release.
+- `workflowId`, `triggerNode`, and `executionId` identify the holding run.
 
 ### Handling failures
 
@@ -279,9 +285,9 @@ everything**. The trigger is a normal n8n node too:
   only if nothing was saved.
 
 1. On **this Delete node**, add an **n8n API** credential (API key +
-   Base URL ending in `/api/v1`; `execution:stop`, plus `execution:read` /
-   `execution:reveal` only if using the scan fallback). No n8n API credential
-   is needed on the trigger.
+   Base URL ending in `/api/v1`; `execution:stop`, plus `execution:read`
+   only if using the scan fallback). No n8n API credential is needed on
+   the trigger.
 2. Delete settles the message (ack or requeue) **without cancelling itself**.
 3. Delete calls `POST /api/v1/executions/{holderExecutionId}/stop`.
 

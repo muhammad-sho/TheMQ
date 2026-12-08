@@ -60,8 +60,8 @@ curl -fsS localhost:3000/health/ready
 `health/ready` returns `200` when TheMQ and Redis are ready. The `API_TOKEN`
 above is passed into the container by Compose. No token is committed; if
 you don't set one, TheMQ generates a 256-bit token on first start,
-persists it in Redis, and never logs it (`docker compose exec
-themq-redis redis-cli GET themq:auth:api-token`). TheMQ is
+persists it in Redis, and never logs it (`docker compose exec redis
+redis-cli GET ${REDIS_KEY_PREFIX:-themq}:auth:api-token`). TheMQ is
 single-instance per Redis prefix.
 
 Messages persist in `./data/redis`; back up that folder to back up your queues.

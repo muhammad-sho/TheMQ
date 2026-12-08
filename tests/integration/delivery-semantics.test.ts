@@ -84,6 +84,28 @@ describe("delivery semantics hardening", () => {
     }
   });
 
+  it("does not overwrite a leased dead-letter copy or leak its replacement holder", async () => {
+    await closeTestBroker(system);
+    system = await buildTestBroker(uniquePrefix("dlq-overwrite"), {
+      MAX_DELIVERY_ATTEMPTS: "1",
+      DEAD_LETTER_QUEUE: "dead",
+    });
+    await system.broker.publish("q", { version: 1 }, { id: "poison" });
+    await system.broker.consume("q", { consumerId: "q1" });
+    await system.broker.requeue("q", "poison");
+
+    await system.broker.consume("dead", { consumerId: "dead1", noExpiry: true });
+    await system.broker.publish("q", { version: 2 }, { id: "poison" });
+    await system.broker.consume("q", { consumerId: "q2" });
+    await system.broker.requeue("q", "poison");
+
+    const existing = await system.broker.getMessage("dead", "q:poison");
+    expect(existing.data).toEqual({ version: 1 });
+    expect(existing.consumerId).toBe("dead1");
+    expect((await system.broker.getMessage("q", "poison")).state).toBe("ready");
+    await system.broker.ack("dead", "q:poison");
+  });
+
   it("moves exhausted messages to a dead-letter queue", async () => {
     // build a separate system with caps
     await closeTestBroker(system);

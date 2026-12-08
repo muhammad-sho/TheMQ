@@ -41,7 +41,7 @@ export function createLogger(options: CreateLoggerOptions = {}): Logger {
         paths: REDACT_PATHS,
         censor: "[Redacted]",
       },
-      ...(pretty
+      ...(pretty && process.env["NODE_ENV"] !== "production"
         ? {
             transport: {
               target: "pino-pretty",

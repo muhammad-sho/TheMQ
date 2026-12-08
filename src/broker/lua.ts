@@ -27,23 +27,33 @@ local function dead_letter(msgKey, id, queue, meta, dlqRegistry, dlqMeta, dlqRea
   local createdAt = redis.call('HGET', msgKey, 'createdAt') or now
   local executionId = redis.call('HGET', msgKey, 'executionId') or ''
   local destId = queue .. ':' .. id
+  local destKey = dlqMsgPrefix .. destId
+  if redis.call('EXISTS', destKey) == 1 then
+    -- A destination already preserves an earlier copy. Return the newly
+    -- exhausted source to ready rather than overwriting or dropping it.
+    local sourcePrefix = msgKey:sub(1, #msgKey - #id)
+    local sourceBase = sourcePrefix:sub(1, #sourcePrefix - 4)
+    redis.call('HSET', msgKey, 'state', 'ready', 'consumer', '', 'visibleAt', 0,
+      'availableAt', now, 'updatedAt', now, 'waitSince', 0, 'executionId', '')
+    redis.call('RPUSH', sourceBase .. 'ready', id)
+    return 'REQUEUED'
+  end
   if redis.call('SISMEMBER', dlqRegistry, dlqQueue) == 0 then
     redis.call('SADD', dlqRegistry, dlqQueue)
   end
   if redis.call('EXISTS', dlqMeta) == 0 then
     init_meta(dlqMeta, now)
   end
-  local destKey = dlqMsgPrefix .. destId
-  local existing = redis.call('EXISTS', destKey)
-  redis.call('LREM', dlqReady, 0, destId)
   redis.call('HSET', destKey,
     'id', destId, 'queue', dlqQueue, 'data', data or 'null', 'state', 'ready',
     'consumer', '', 'deliveries', deliveries, 'availableAt', now, 'visibleAt', 0,
     'createdAt', createdAt, 'updatedAt', now, 'waitSince', 0, 'executionId', executionId)
+  redis.call('LREM', dlqReady, 0, destId)
   redis.call('RPUSH', dlqReady, destId)
-  if existing == 0 then redis.call('HINCRBY', dlqMeta, 'published', 1) end
+  redis.call('HINCRBY', dlqMeta, 'published', 1)
   redis.call('DEL', msgKey)
   redis.call('HINCRBY', meta, 'deadLettered', 1)
+  return 'MOVED'
 end
 `;
 
@@ -172,7 +182,7 @@ local function promote_due(ready, delayed, msgPrefix, now, scan)
   for _, id in ipairs(due) do
     redis.call('ZREM', delayed, id)
     local m = msgPrefix .. id
-    if redis.call('EXISTS', m) == 1 then
+    if redis.call('EXISTS', m) == 1 and redis.call('HGET', m, 'state') == 'delayed' then
       redis.call('HSET', m, 'state', 'ready', 'availableAt', now, 'updatedAt', now, 'waitSince', 0)
       redis.call('RPUSH', ready, id)
       promoted = promoted + 1
@@ -195,8 +205,12 @@ local function reclaim_expired(meta, ready, unacked, msgPrefix, pendPrefix, now,
     if redis.call('EXISTS', m) == 1 then
       local deliveries = tonumber(redis.call('HGET', m, 'deliveries')) or 0
       if maxAttempts > 0 and deliveries >= maxAttempts and dlqQueue ~= '' and queue ~= dlqQueue then
-        dead_letter(m, id, queue, meta, dlqRegistry, dlqMeta, dlqReady, dlqQueue, dlqMsgPrefix, now)
-        dead = dead + 1
+        local outcome = dead_letter(m, id, queue, meta, dlqRegistry, dlqMeta, dlqReady, dlqQueue, dlqMsgPrefix, now)
+        if outcome == 'MOVED' then
+          dead = dead + 1
+        elseif outcome == 'REQUEUED' then
+          reclaimed = reclaimed + 1
+        end
       else
         redis.call('HSET', m, 'state', 'ready', 'consumer', '', 'visibleAt', 0,
           'updatedAt', now, 'waitSince', 0, 'executionId', '')
@@ -297,17 +311,14 @@ if exists == 0 then
     end
   end
 else
+  if ARGV[7] == 'skip' then
+    return skipped()
+  end
   if ARGV[6] ~= '1' then
-    if ARGV[7] == 'skip' then
-      return skipped()
-    end
     return {'CONFLICT'}
   end
   local current = redis.call('HGET', KEYS[5], 'state')
   if current == 'unacked' then
-    if ARGV[7] == 'skip' then
-      return skipped()
-    end
     return {'LEASED'}
   end
   upserted = 1
@@ -337,7 +348,7 @@ end
 redis.call('HSET', KEYS[5],
   'id', ARGV[2], 'queue', ARGV[1], 'data', ARGV[3], 'state', state,
   'consumer', '', 'deliveries', 0, 'availableAt', ARGV[4], 'visibleAt', 0,
-  'updatedAt', ARGV[5], 'waitSince', 0)
+  'updatedAt', ARGV[5], 'waitSince', 0, 'executionId', '')
 local createdAt = ARGV[5]
 if exists == 1 then
   createdAt = redis.call('HGET', KEYS[5], 'createdAt')
@@ -564,9 +575,15 @@ if ARGV[4] ~= '' then
   redis.call('HSET', KEYS[5], 'data', ARGV[4])
 end
 if maxAttempts > 0 and deliveries >= maxAttempts and dlqQueue ~= '' and ARGV[6] ~= dlqQueue then
-  dead_letter(KEYS[5], ARGV[1], ARGV[6], KEYS[1], KEYS[6], KEYS[7], KEYS[8],
+  local outcome = dead_letter(KEYS[5], ARGV[1], ARGV[6], KEYS[1], KEYS[6], KEYS[7], KEYS[8],
     dlqQueue, ARGV[9], ARGV[2])
-  return {'DLQ', deliveries, owner or ''}
+  if outcome == 'MOVED' then
+    return {'DLQ', deliveries, owner or ''}
+  end
+  if outcome == 'REQUEUED' then
+    redis.call('HINCRBY', KEYS[1], 'requeued', 1)
+    return {'OK', deliveries, 'ready', ARGV[2], owner or ''}
+  end
 end
 local next = place_waiting(KEYS[2], KEYS[3], ARGV[1], ARGV[5], ARGV[2])
 redis.call('HSET', KEYS[5], 'state', next, 'consumer', '', 'visibleAt', 0,
@@ -600,33 +617,33 @@ return {'OK', state or ''}
  * Moves the message between ready and delayed as needed. A ready message
  * whose new TTL is still zero keeps its FIFO position; crossing between
  * ready and delayed necessarily re-places it.
- * KEYS: meta, ready, delayed, msg
+ * KEYS: ready, delayed, msg
  * ARGV: id, availableAt, now
  * Returns {'OK', state} | {'NOT_FOUND'} | {'CONFLICT', state}.
  */
 export const SET_TTL_SCRIPT = `${WAITING_HELPERS}
-if redis.call('EXISTS', KEYS[4]) == 0 then
+if redis.call('EXISTS', KEYS[3]) == 0 then
   return {'NOT_FOUND'}
 end
-local state = redis.call('HGET', KEYS[4], 'state')
+local state = redis.call('HGET', KEYS[3], 'state')
 if state == 'unacked' then
   return {'CONFLICT', state}
 end
 local next
 if tonumber(ARGV[2]) <= tonumber(ARGV[3]) then
   if state == 'delayed' then
-    redis.call('ZREM', KEYS[3], ARGV[1])
-    redis.call('RPUSH', KEYS[2], ARGV[1])
+    redis.call('ZREM', KEYS[2], ARGV[1])
+    redis.call('RPUSH', KEYS[1], ARGV[1])
   end
   next = 'ready'
 else
   if state == 'ready' then
-    redis.call('LREM', KEYS[2], 0, ARGV[1])
+    redis.call('LREM', KEYS[1], 0, ARGV[1])
   end
-  redis.call('ZADD', KEYS[3], ARGV[2], ARGV[1])
+  redis.call('ZADD', KEYS[2], ARGV[2], ARGV[1])
   next = 'delayed'
 end
-redis.call('HSET', KEYS[4], 'state', next, 'availableAt', ARGV[2],
+redis.call('HSET', KEYS[3], 'state', next, 'availableAt', ARGV[2],
   'updatedAt', ARGV[3], 'waitSince', 0)
 return {'OK', next}
 `;
@@ -644,6 +661,7 @@ export const CANCEL_CONSUMER_SCRIPT = `${META_HELPERS}${DEAD_LETTER_HELPER}
 local res = redis.call('SSCAN', KEYS[5], ARGV[4], 'COUNT', tonumber(ARGV[5]))
 local next = res[1]
 local requeued = 0
+local dead = 0
 local maxAttempts = tonumber(ARGV[6]) or 0
 local dlqQueue = ARGV[7]
 local dlqMsgPrefix = ARGV[8]
@@ -655,7 +673,12 @@ for _, id in ipairs(res[2]) do
     redis.call('SREM', KEYS[5], id)
     local deliveries = tonumber(redis.call('HGET', m, 'deliveries')) or 0
     if maxAttempts > 0 and deliveries >= maxAttempts and dlqQueue ~= '' and queue ~= dlqQueue then
-      dead_letter(m, id, queue, KEYS[1], KEYS[6], KEYS[7], KEYS[8], dlqQueue, dlqMsgPrefix, ARGV[2])
+      local outcome = dead_letter(m, id, queue, KEYS[1], KEYS[6], KEYS[7], KEYS[8], dlqQueue, dlqMsgPrefix, ARGV[2])
+      if outcome == 'MOVED' then
+        dead = dead + 1
+      elseif outcome == 'REQUEUED' then
+        requeued = requeued + 1
+      end
     else
       redis.call('HSET', m, 'state', 'ready', 'consumer', '', 'visibleAt', 0,
         'updatedAt', ARGV[2], 'waitSince', 0, 'executionId', '')
@@ -673,7 +696,7 @@ if next == '0' then
   redis.call('DEL', KEYS[5])
   redis.call('HDEL', KEYS[4], ARGV[1])
 end
-return {'OK', requeued, next}
+return {'OK', requeued, next, dead}
 `;
 
 /**
@@ -692,6 +715,7 @@ end
 local res = redis.call('ZSCAN', KEYS[4], ARGV[5], 'COUNT', tonumber(ARGV[6]))
 local next = res[1]
 local requeued = 0
+local dead = 0
 local maxAttempts = tonumber(ARGV[7]) or 0
 local dlqQueue = ARGV[8]
 local dlqMsgPrefix = ARGV[9]
@@ -708,7 +732,12 @@ for i = 1, #res[2], 2 do
     end
     local deliveries = tonumber(redis.call('HGET', m, 'deliveries')) or 0
     if maxAttempts > 0 and deliveries >= maxAttempts and dlqQueue ~= '' and ARGV[1] ~= dlqQueue then
-      dead_letter(m, id, ARGV[1], KEYS[2], KEYS[6], KEYS[7], KEYS[8], dlqQueue, dlqMsgPrefix, ARGV[2])
+      local outcome = dead_letter(m, id, ARGV[1], KEYS[2], KEYS[6], KEYS[7], KEYS[8], dlqQueue, dlqMsgPrefix, ARGV[2])
+      if outcome == 'MOVED' then
+        dead = dead + 1
+      elseif outcome == 'REQUEUED' then
+        requeued = requeued + 1
+      end
     else
       redis.call('HSET', m, 'state', 'ready', 'consumer', '', 'visibleAt', 0,
         'updatedAt', ARGV[2], 'waitSince', 0, 'executionId', '')
@@ -723,7 +752,7 @@ end
 if next == '0' then
   redis.call('DEL', KEYS[5])
 end
-return {'OK', requeued, next}
+return {'OK', requeued, next, dead}
 `;
 
 /**
@@ -768,7 +797,7 @@ return {'OK',
  * call this once they know their execution id; community nodes cannot
  * read the emitted id from inside `emit`, but `execute` can.
  * KEYS: msg
- * ARGV: executionId
+ * ARGV: executionId, consumerId(optional; verify lease ownership)
  * Returns {'OK'} | {'NOT_FOUND'} | {'CONFLICT', state}.
  */
 export const SET_EXECUTION_SCRIPT = `
@@ -778,6 +807,12 @@ end
 local state = redis.call('HGET', KEYS[1], 'state')
 if state ~= 'unacked' then
   return {'CONFLICT', state or ''}
+end
+if ARGV[2] ~= nil and ARGV[2] ~= '' then
+  local consumer = redis.call('HGET', KEYS[1], 'consumer') or ''
+  if consumer ~= ARGV[2] then
+    return {'CONFLICT', 'consumer'}
+  end
 end
 redis.call('HSET', KEYS[1], 'executionId', ARGV[1])
 return {'OK'}

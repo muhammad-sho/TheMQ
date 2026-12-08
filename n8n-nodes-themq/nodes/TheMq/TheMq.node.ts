@@ -51,17 +51,14 @@ function itemMatchesMessage(
   return json["messageId"] === messageId || json["id"] === messageId;
 }
 
-/** Scan a TheMQ trigger output for `messageId` on `queue`, in one workflow. */
+/** Scan a TheMQ trigger output for `messageId` on `queue`. */
 function executionHasMessage(
   execution: unknown,
   messageId: string,
   queue: string,
-  workflowId: string | null,
+  holderConsumerId: string,
 ): boolean {
   const executionRecord = asRecord(execution);
-  const executionWorkflowId =
-    executionRecord.workflowId ?? asRecord(executionRecord.workflowData).id;
-  if (workflowId !== null && executionWorkflowId !== workflowId) return false;
   const data = asRecord(executionRecord.data);
   const resultData = asRecord(data.resultData ?? executionRecord.resultData);
   const runData = resultData.runData ?? executionRecord.runData;
@@ -77,9 +74,11 @@ function executionHasMessage(
         for (const item of branch) {
           const json = asRecord(asRecord(item).json);
           const nestedJson = asRecord(json.json);
-          if (typeof json["triggerNode"] === "string" && json["triggerNode"] !== key) continue;
-          if (itemMatchesMessage(json, messageId, queue)) return true;
-          if (itemMatchesMessage(nestedJson, messageId, queue)) return true;
+          for (const candidate of [json, nestedJson]) {
+            if (candidate["triggerNode"] !== key) continue;
+            if (candidate["consumerId"] !== holderConsumerId) continue;
+            if (itemMatchesMessage(candidate, messageId, queue)) return true;
+          }
         }
       }
     }
@@ -108,7 +107,7 @@ async function findExecutionForMessage(
   messageId: string,
   selfExecutionId: string | undefined,
   queue: string,
-  workflowId: string | null,
+  holderConsumerId: string,
 ): Promise<string | undefined> {
   for (let attempt = 0; attempt < 3; attempt += 1) {
     for (const status of ["running", "waiting"]) {
@@ -125,7 +124,7 @@ async function findExecutionForMessage(
             typeof rawId === "string" || typeof rawId === "number" ? String(rawId) : undefined;
           if (id === undefined) continue;
           if (id === selfExecutionId) continue; // never cancel THIS execution
-          if (executionHasMessage(execution, messageId, queue, workflowId)) return id;
+          if (executionHasMessage(execution, messageId, queue, holderConsumerId)) return id;
         }
         const next = body["nextCursor"];
         cursor = typeof next === "string" ? next : "";
@@ -373,12 +372,12 @@ export class TheMq implements INodeType {
   async execute(this: IExecuteFunctions): Promise<INodeExecutionData[][]> {
     const items = this.getInputData();
     const returnData: INodeExecutionData[] = [];
-    const operation = strParam(this.getNodeParameter("operation", 0));
 
     for (let i = 0; i < items.length; i++) {
-      const queue = strParam(this.getNodeParameter("queue", i, "")).trim();
-      const messageId = strParam(this.getNodeParameter("messageId", i, "")).trim();
       try {
+        const operation = strParam(this.getNodeParameter("operation", i, "publish"), "publish");
+        const queue = strParam(this.getNodeParameter("queue", i, "")).trim();
+        const messageId = strParam(this.getNodeParameter("messageId", i, "")).trim();
         if (queue === "") {
           throw new NodeOperationError(this.getNode(), "Queue is required.", { itemIndex: i });
         }
@@ -409,15 +408,22 @@ export class TheMq implements INodeType {
           );
           returnData.push({ json: toDataObject(response) });
         } else if (operation === "ack") {
-          const response = toDataObject(
-            await request.call(
-              this,
-              "POST",
-              messageActionPath(queue, messageId, "ack"),
-              undefined,
-              { itemIndex: i, operation, queue, messageId },
-            ),
-          );
+          let response: IDataObject = {};
+          let alreadySettled = false;
+          try {
+            response = toDataObject(
+              await request.call(
+                this,
+                "POST",
+                messageActionPath(queue, messageId, "ack"),
+                undefined,
+                { itemIndex: i, operation, queue, messageId },
+              ),
+            );
+          } catch (ackError) {
+            if (apiCodeOf(ackError) !== "NOT_FOUND") throw ackError;
+            alreadySettled = true;
+          }
           // Resolve a waiting trigger fast (best-effort: the HTTP
           // acknowledgement above already settled).
           try {
@@ -432,7 +438,10 @@ export class TheMq implements INodeType {
           } catch {
             // ignore — standalone acknowledgement already succeeded
           }
-          returnData.push({ json: { queue, messageId, acked: true, ...response } });
+          returnData.push({
+            json: { queue, messageId, acked: true, alreadySettled, ...response },
+            pairedItem: { item: i },
+          });
         } else if (operation === "requeue") {
           const options = this.getNodeParameter("options", i, {}) as {
             messageData?: unknown;
@@ -551,7 +560,7 @@ export class TheMq implements INodeType {
                 throw new NodeOperationError(
                   this.getNode(),
                   "Cancel Workflow options require an n8n API credential on this Delete node " +
-                    "(n8n API key + Base URL ending in /api/v1, execution read + stop scopes).",
+                    "(n8n API key + Base URL ending in /api/v1; execution stop, plus read for scan fallback).",
                   { itemIndex: i },
                 );
               }
@@ -560,6 +569,7 @@ export class TheMq implements INodeType {
               // id the trigger saved in TheMQ (real execution id inside
               // `execute`), then fall back to scanning n8n.
               let savedExecutionId = "";
+              let holderConsumerId = "";
               try {
                 const current = await request.call(
                   this,
@@ -569,6 +579,8 @@ export class TheMq implements INodeType {
                   { ...requestContext, operation: "get" },
                 );
                 const holder = asRecord(current["holder"]);
+                holderConsumerId =
+                  typeof current["consumerId"] === "string" ? current["consumerId"] : "";
                 savedExecutionId =
                   holder["connected"] === true && typeof holder["executionId"] === "string"
                     ? holder["executionId"]
@@ -586,7 +598,7 @@ export class TheMq implements INodeType {
                   messageId,
                   selfExecutionId,
                   queue,
-                  this.getWorkflow?.().id ?? null,
+                  holderConsumerId,
                 );
               }
               if (holderExecutionId === undefined) {
@@ -917,8 +929,12 @@ async function request(
       }),
     );
   } catch (error) {
-    throw new NodeOperationError(this.getNode(), describeApiError(error, { ...context, baseUrl }), {
-      itemIndex: context.itemIndex,
-    });
+    const wrapped = new NodeOperationError(
+      this.getNode(),
+      describeApiError(error, { ...context, baseUrl }),
+      { itemIndex: context.itemIndex },
+    );
+    Object.assign(wrapped, { cause: error });
+    throw wrapped;
   }
 }

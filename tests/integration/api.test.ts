@@ -225,6 +225,18 @@ describe("broker HTTP API", () => {
     });
     expect(res.status).toBe(200);
 
+    // Skip wins over upsert when both are requested.
+    res = await post({ id: "msg_sk_upsert", data: { v: 1 } });
+    expect(res.status).toBe(201);
+    res = await post({
+      id: "msg_sk_upsert",
+      data: { v: 99 },
+      upsert: true,
+      onConflict: "skip",
+    });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ skipped: true, upserted: false });
+
     // Unknown policy value is a validation error, not a publish.
     res = await post({ id: "msg_sk2", data: { v: 1 }, onConflict: "replace" });
     expect(res.status).toBe(400);

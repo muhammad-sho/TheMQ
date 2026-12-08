@@ -12,14 +12,31 @@ services:
       # No token is committed. Unset/empty API_TOKEN -> TheMQ generates a
       # 256-bit token on first start, persisted in Redis, never logged;
       # fetch it with:
-      #   docker compose exec themq-redis redis-cli GET themq:auth:api-token
+      #   docker compose exec redis redis-cli GET ${REDIS_KEY_PREFIX:-themq}:auth:api-token
       # Or pin one (>=16 chars): API_TOKEN=your-own-token docker compose up -d
       API_TOKEN: ${API_TOKEN:-}
-      # Matches the image default (Docker network service name).
-      REDIS_URL: redis://redis:6379
-      # Do not mutate this Redis server; it is dedicated here, but safe
-      # defaults win. Opt in explicitly on a scratch server only.
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+      REDIS_KEY_PREFIX: ${REDIS_KEY_PREFIX:-themq}
       REDIS_TUNING: ${REDIS_TUNING:-false}
+      REDIS_MAXMEMORY_MB: ${REDIS_MAXMEMORY_MB:-256}
+      API_HOST: ${API_HOST:-0.0.0.0}
+      API_PORT: 3000
+      AUTH_DISABLED: ${AUTH_DISABLED:-false}
+      TRUST_PROXY: ${TRUST_PROXY:-false}
+      RATE_LIMIT_MAX_PER_MINUTE: ${RATE_LIMIT_MAX_PER_MINUTE:-1000}
+      WS_FRAME_RATE_LIMIT_PER_SECOND: ${WS_FRAME_RATE_LIMIT_PER_SECOND:-1000}
+      DEFAULT_VISIBILITY_TIMEOUT_MS: ${DEFAULT_VISIBILITY_TIMEOUT_MS:-30000}
+      DEFAULT_PREFETCH: ${DEFAULT_PREFETCH:-100}
+      MAX_CONSUME_COUNT: ${MAX_CONSUME_COUNT:-100}
+      SWEEPER_INTERVAL_MS: ${SWEEPER_INTERVAL_MS:-1000}
+      MAX_MESSAGE_BYTES: ${MAX_MESSAGE_BYTES:-1048576}
+      MAX_QUEUE_LENGTH: ${MAX_QUEUE_LENGTH:-0}
+      MAX_DELIVERY_ATTEMPTS: ${MAX_DELIVERY_ATTEMPTS:-0}
+      DEAD_LETTER_QUEUE: ${DEAD_LETTER_QUEUE:-}
+      DEFAULT_WAIT_FOR_QUEUES_TIMEOUT_MS: ${DEFAULT_WAIT_FOR_QUEUES_TIMEOUT_MS:-0}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      LOG_PRETTY: ${LOG_PRETTY:-false}
+      # Safe in the production image; human formatting falls back to JSON.
 
   redis:
     image: redis:7-alpine

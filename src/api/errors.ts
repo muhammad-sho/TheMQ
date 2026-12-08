@@ -110,6 +110,7 @@ const CONNECTION_MESSAGE_PATTERNS = [
   /stream isn't writeable/i,
   /offline queue/i,
   /max retries per request/i,
+  /command timed out/i,
 ];
 
 /** True when the error means Redis could not be reached. */

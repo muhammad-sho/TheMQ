@@ -31,6 +31,8 @@ export interface SubscriberOptions {
   /** Ask the consumer to cancel the workflow holding `messageId`. */
   notifyCancel?:
     ((messageId: string, deliveryCount: number, exceptExecutionId?: string) => void) | undefined;
+  /** Close the transport holding this registration. */
+  close?: (() => void) | undefined;
 }
 
 export interface SubscriberHandle {
@@ -44,14 +46,17 @@ export interface SubscriberHandle {
   token: number;
 }
 
+type RemoveResult = "removed" | "absent" | "replaced";
+
 interface Subscriber extends SubscriberHandle {
   prefetch: number;
   waitForQueues: WaitForQueuesEntry[];
-  waitForQueuesTimeoutMs: number;
+  waitForQueuesTimeoutMs?: number | undefined;
   send: (message: OutgoingMessage) => void;
   cancelExecution: boolean;
   notifyCancel?:
     ((messageId: string, deliveryCount: number, exceptExecutionId?: string) => void) | undefined;
+  close?: (() => void) | undefined;
 }
 
 let nextToken = 1;
@@ -65,6 +70,8 @@ export class SubscriptionManager {
   private readonly subscribers = new Map<string, Map<string, Subscriber>>();
   /** Dependency queue -> subscribers gated on it (for targeted wake-ups). */
   private readonly dependents = new Map<string, Set<Subscriber>>();
+  /** Cancellation already completed for removed registration tokens. */
+  private readonly cancelledTokens = new Set<number>();
   private unsubscribeChange: (() => void) | undefined;
   private unsubscribeDelete: (() => void) | undefined;
 
@@ -113,10 +120,11 @@ export class SubscriptionManager {
       token: nextToken++,
       prefetch: options.prefetch,
       waitForQueues: options.waitForQueues ?? [],
-      waitForQueuesTimeoutMs: options.waitForQueuesTimeoutMs ?? 0,
+      waitForQueuesTimeoutMs: options.waitForQueuesTimeoutMs,
       send: options.send,
       cancelExecution: options.cancelExecution === true,
       ...(options.notifyCancel !== undefined ? { notifyCancel: options.notifyCancel } : {}),
+      ...(options.close !== undefined ? { close: options.close } : {}),
     };
     let byConsumer = this.subscribers.get(options.queue);
     if (!byConsumer) {
@@ -133,25 +141,75 @@ export class SubscriptionManager {
     try {
       await this.fillSubscriber(subscriber);
     } catch (err) {
-      this.unindexDependencies(subscriber);
-      byConsumer.delete(consumerId);
-      if (byConsumer.size === 0) this.subscribers.delete(options.queue);
+      // Only a stale failed fill may clean up; never erase a live
+      // replacement registered with the same consumer id.
+      const replacement = byConsumer.get(consumerId);
+      const hasReplacement = replacement !== undefined && replacement.token !== subscriber.token;
+      if (!hasReplacement) {
+        if (replacement?.token === subscriber.token) this.remove(subscriber);
+        // `fillSubscriber` may already have unregistered on send failure.
+        // Best-effort cancellation covers phantom leases; a live replacement
+        // remains untouched.
+        await this.broker.cancelConsumer(options.queue, consumerId).catch((cancelErr: unknown) => {
+          this.logger?.warn(
+            { err: cancelErr, queue: options.queue, consumer: consumerId, event: "cancel-failed" },
+            "Cancel on failed subscription fill failed",
+          );
+        });
+      }
       throw err;
     }
     return { queue: options.queue, consumerId, token: subscriber.token };
   }
 
   /** Unregister without touching leases (the route cancels the consumer). */
-  remove(handle: SubscriberHandle): void {
+  remove(handle: SubscriberHandle): RemoveResult {
     const byConsumer = this.subscribers.get(handle.queue);
     const current = byConsumer?.get(handle.consumerId);
     // Identity check: a stale socket from a replaced connection shares the
     // consumerId but holds an old token, so it can never drop the live one.
-    if (byConsumer === undefined || current === undefined) return;
-    if (current.token !== handle.token) return;
+    if (byConsumer === undefined || current === undefined) return "absent";
+    if (current.token !== handle.token) return "replaced";
     this.unindexDependencies(current);
     byConsumer.delete(handle.consumerId);
     if (byConsumer.size === 0) this.subscribers.delete(handle.queue);
+    return "removed";
+  }
+
+  /** Unregister one consumer, cancel its leases, and optionally close its transport. */
+  async cancelConsumer(
+    queue: string,
+    consumerId: string,
+    closeTransport = true,
+    expectedToken?: number,
+  ): Promise<{ requeued: number }> {
+    const current = this.subscribers.get(queue)?.get(consumerId);
+    // A stale socket must not cancel work leased to a reconnected consumer.
+    if (expectedToken !== undefined && current?.token !== expectedToken) return { requeued: 0 };
+    if (current !== undefined) {
+      this.remove({
+        queue,
+        consumerId,
+        token: current.token,
+      });
+    }
+    const result = await this.broker.cancelConsumer(queue, consumerId);
+    if (current !== undefined) this.cancelledTokens.add(current.token);
+    if (closeTransport) {
+      try {
+        current?.close?.();
+      } catch {
+        // Closing an already-closed transport is harmless.
+      }
+    }
+    return result;
+  }
+
+  /** Whether `handle` belonged to an already-completed cancellation. */
+  takeCancelled(handle: SubscriberHandle): boolean {
+    if (!this.cancelledTokens.has(handle.token)) return false;
+    this.cancelledTokens.delete(handle.token);
+    return true;
   }
 
   /** Deliver newly available messages to one consumer (ack top-up). */
@@ -176,7 +234,7 @@ export class SubscriptionManager {
     }
     const subscriber = this.subscribers.get(queue)?.get(consumerId);
     if (subscriber === undefined) {
-      return { connected: false, cancelExecution: false, executionId: null };
+      return { connected: false, cancelExecution: false, executionId: executionId ?? null };
     }
     return {
       connected: true,
@@ -364,7 +422,7 @@ export class SubscriptionManager {
           ...(subscriber.waitForQueues.length > 0
             ? { waitForQueues: subscriber.waitForQueues }
             : {}),
-          ...(subscriber.waitForQueuesTimeoutMs > 0
+          ...(subscriber.waitForQueuesTimeoutMs !== undefined
             ? { waitForQueuesTimeoutMs: subscriber.waitForQueuesTimeoutMs }
             : {}),
         });
