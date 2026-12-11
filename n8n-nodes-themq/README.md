@@ -269,7 +269,9 @@ extra wiring.
   - **Cancel Workflow and Requeue** — acknowledge the processing message,
     cancel the workflow holding it (never the workflow running this Publish
     node), and queue the new data and delay again with the **same** delivery
-    count. Needs an **n8n API** credential on this Publish node (same
+    count (at the server's delivery cap the new data dead-letters instead —
+    `deadLettered: true` in the output — and the holder is still cancelled).
+    Needs an **n8n API** credential on this Publish node (same
     credential as Delete cancellation); it is checked before anything is
     published. Output adds `ifProcessingApplied`, `holderConsumerId`,
     `holderExecutionId`, `executionCancelled`, and

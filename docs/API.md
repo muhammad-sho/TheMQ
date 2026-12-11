@@ -184,7 +184,12 @@ longer accepted):
     (the saved execution id, or `null`), and `cancelSignaled` (`true`
     when a connected holder that declared `cancelExecution` was sent
     a cancel frame; the caller stops the workflow via
-    `holderExecutionId` otherwise).
+    `holderExecutionId` otherwise). Because the count is preserved, a
+    message already at `MAX_DELIVERY_ATTEMPTS` dead-letters with the
+    new data instead of requeueing (`deadLettered: true` plus
+    `deadLetterQueue`/`deadLetteredId`; the holder is still reported
+    for cancellation). Plain `"requeue"` resets the count to `0`, so
+    it never dead-letters.
 
 - New id → `201 Created`: `{id, queue, state, availableAt, createdAt,
 upserted: false, skipped: false, deliveryCount: 0}` — for every

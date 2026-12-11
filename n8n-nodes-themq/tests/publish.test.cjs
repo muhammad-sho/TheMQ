@@ -309,6 +309,42 @@ test("publish cancel_requeue reports a failed stop honestly", async () => {
   assert.equal(result[0][0].json.executionCancelled, false);
 });
 
+test("publish cancel_requeue still stops the holder when the copy dead-letters at the cap", async () => {
+  const ctx = context(
+    { ...base, ifProcessing: "cancel_requeue" },
+    {
+      publishResponse: {
+        id: "msg",
+        queue: "q",
+        state: "ready",
+        upserted: true,
+        skipped: false,
+        deliveryCount: 3,
+        ifProcessingApplied: "cancel_requeue",
+        holderConsumerId: "c1",
+        holderExecutionId: "holder-exec",
+        deadLettered: true,
+        deadLetterQueue: "dead",
+        deadLetteredId: "q:msg",
+      },
+    },
+  );
+
+  const result = await new TheMq().execute.call(ctx);
+
+  assert.equal(result[0][0].json.deadLettered, true);
+  assert.equal(result[0][0].json.deadLetteredId, "q:msg");
+  assert.equal(result[0][0].json.executionCancelled, true);
+  assert.ok(
+    ctx.calls.some(
+      (call) =>
+        call.credential === "n8nApi" &&
+        call.method === "POST" &&
+        call.url === "/executions/holder-exec/stop",
+    ),
+  );
+});
+
 test("publish rejects an unknown If Processing action", async () => {
   const ctx = context({ ...base, ifProcessing: "replace" });
 

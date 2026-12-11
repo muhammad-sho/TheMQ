@@ -29,8 +29,9 @@ Delivery is at-least-once, so make consumers idempotent.
   until they ack, requeue, or disconnect (RabbitMQ-style).
 - **Requeue on your terms** — return a message with a new payload and/or a
   delay, under the same id.
-- **Upsert + skip-on-conflict publishing** — update in place, or treat a
-  duplicate id as state instead of an error.
+- **Upsert + if-processing publishing** — update a waiting message in
+  place with new data and delay; for a message already being processed,
+  choose error, skip, requeue, or cancel-and-requeue on publish.
 - **Delayed messages** — per-message TTL before first availability.
 - **Competing consumers** with server-side prefetch caps.
 - **Cross-queue dependency gates** — hold a message until the same id is gone

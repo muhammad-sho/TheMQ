@@ -381,6 +381,45 @@ describe("broker publish/consume/ack", () => {
     expect((await system.broker.getQueue("q")).deadLettered).toBe(1);
   });
 
+  it("cancel_requeue at the cap keeps the copy queued while its DLQ copy is leased", async () => {
+    await closeTestBroker(system);
+    system = await buildTestBroker(uniquePrefix("pub-dlq-park"), {
+      MAX_DELIVERY_ATTEMPTS: "1",
+      DEAD_LETTER_QUEUE: "dead",
+    });
+    // Exhaust one copy into the DLQ and lease the DLQ copy.
+    await system.broker.publish("q", { v: 1 }, { id: "poison" });
+    await system.broker.consume("q", { consumerId: "q1" });
+    await system.broker.requeue("q", "poison");
+    await system.broker.consume("dead", { consumerId: "dead1", noExpiry: true });
+    // A fresh copy of the same id reaches the cap in the source queue.
+    await system.broker.publish("q", { v: 2 }, { id: "poison" });
+    await system.broker.consume("q", { consumerId: "q1" });
+    const replaced = await system.broker.publish(
+      "q",
+      { v: 3 },
+      { id: "poison", ifProcessing: "cancel_requeue" },
+    );
+    // The leased DLQ copy must not be overwritten: the replacement
+    // stays in the source queue on the publish terms instead.
+    expect(replaced.deadLettered).toBeUndefined();
+    expect(replaced).toMatchObject({
+      state: "ready",
+      deliveryCount: 1,
+      ifProcessingApplied: "cancel_requeue",
+      holderConsumerId: "q1",
+    });
+    expect(await system.broker.getMessage("q", "poison")).toMatchObject({
+      data: { v: 3 },
+      deliveryCount: 1,
+      state: "ready",
+    });
+    expect(await system.broker.getMessage("dead", "q:poison")).toMatchObject({
+      data: { v: 1 },
+      consumerId: "dead1",
+    });
+  });
+
   it("shares work across competing consumers without duplicates", async () => {
     for (let i = 0; i < 10; i += 1) {
       await system.broker.publish("q", { n: i }, { id: `msg_w${String(i)}` });
