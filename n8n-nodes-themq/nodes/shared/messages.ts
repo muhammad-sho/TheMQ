@@ -1,7 +1,13 @@
+export type PublishIfProcessing = "error" | "skip" | "requeue" | "cancel_requeue";
+
 export interface PublishOptions {
   ttlMs?: number | undefined;
+  /** Update a waiting (ready/delayed) message in place. */
   upsert?: boolean | undefined;
-  onConflict?: "skip" | undefined;
+  /** Policy applied only when the existing message is leased (processing). */
+  ifProcessing?: PublishIfProcessing | undefined;
+  /** Execution that must never be asked to cancel itself (cancel_requeue only). */
+  exceptExecutionId?: string | undefined;
 }
 
 /** Build the publish body; omitted options stay absent on the wire. */
@@ -13,7 +19,12 @@ export function buildPublishBody(
   const body: Record<string, unknown> = { id, data };
   if (options.ttlMs !== undefined) body["ttlMs"] = options.ttlMs;
   if (options.upsert === true) body["upsert"] = true;
-  if (options.onConflict === "skip") body["onConflict"] = "skip";
+  if (options.ifProcessing !== undefined && options.ifProcessing !== "error") {
+    body["ifProcessing"] = options.ifProcessing;
+  }
+  if (options.ifProcessing === "cancel_requeue" && options.exceptExecutionId) {
+    body["exceptExecutionId"] = options.exceptExecutionId;
+  }
   return body;
 }
 

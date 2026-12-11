@@ -184,7 +184,7 @@ describe("broker HTTP API", () => {
     expect(stats.ready).toBe(1);
   });
 
-  it("skips on conflict instead of failing when asked", async () => {
+  it("applies ifProcessing only to leased messages, never to waiting ones", async () => {
     await fetch(`${base}/queues/sk`, { method: "PUT" });
     const post = (body: unknown): Promise<Response> =>
       fetch(`${base}/queues/sk/messages`, {
@@ -192,53 +192,73 @@ describe("broker HTTP API", () => {
         headers: { "content-type": "application/json" },
         body: JSON.stringify(body),
       });
+    const consume = (): Promise<Response> =>
+      fetch(`${base}/queues/sk/consume`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ consumerId: "worker-1" }),
+      });
 
-    let res = await post({ id: "msg_sk", data: { v: 1 } });
+    let res = await post({ id: "msg_sk", data: { v: 1 }, ttlMs: 60_000 });
     expect(res.status).toBe(201);
 
-    // Queued duplicate: 200 with the current state, message untouched.
-    res = await post({ id: "msg_sk", data: { v: 2 }, onConflict: "skip" });
+    // Waiting (delayed, not leased) duplicate: every ifProcessing
+    // policy conflicts like a plain duplicate; upsert alone updates it.
+    for (const policy of ["skip", "requeue", "cancel_requeue"]) {
+      res = await post({ id: "msg_sk", data: { v: 2 }, ifProcessing: policy });
+      expect(res.status).toBe(409);
+    }
+    res = await fetch(`${base}/queues/sk/messages/msg_sk`);
+    expect(await res.json()).toMatchObject({ data: { v: 1 }, state: "delayed" });
+    res = await post({ id: "msg_sk", data: { v: 2 }, upsert: true, ifProcessing: "skip" });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ upserted: true, skipped: false, state: "ready" });
+
+    // Leased duplicate: skip leaves it untouched, holder still acks fine.
+    res = await consume();
+    expect(res.status).toBe(200);
+    res = await post({ id: "msg_sk", data: { v: 3 }, ifProcessing: "skip" });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ skipped: true, state: "unacked" });
+    // Upsert does not override skip either: leased is ifProcessing's domain.
+    res = await post({ id: "msg_sk", data: { v: 3 }, upsert: true, ifProcessing: "skip" });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ skipped: true, upserted: false });
+    res = await fetch(`${base}/queues/sk/messages/msg_sk`);
+    expect(await res.json()).toMatchObject({ data: { v: 2 } });
+
+    // Leased + requeue: settled and replaced at a fresh delivery count.
+    res = await post({ id: "msg_sk", data: { v: 4 }, ifProcessing: "requeue" });
     expect(res.status).toBe(200);
     expect(await res.json()).toMatchObject({
-      id: "msg_sk",
-      skipped: true,
-      upserted: false,
+      ifProcessingApplied: "requeue",
+      holderConsumerId: "worker-1",
+      deliveryCount: 0,
       state: "ready",
     });
     res = await fetch(`${base}/queues/sk/messages/msg_sk`);
-    expect(await res.json()).toMatchObject({ data: { v: 1 } });
+    expect(await res.json()).toMatchObject({ data: { v: 4 }, deliveryCount: 0 });
 
-    // Leased duplicate: 200 with unacked state, lease holder still acks fine.
-    res = await fetch(`${base}/queues/sk/consume`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ consumerId: "worker-1" }),
+    // Leased again + cancel_requeue: same delivery count preserved,
+    // holder reported, and no WS holder to signal (cancelSignaled false).
+    res = await consume();
+    expect(res.status).toBe(200);
+    res = await post({ id: "msg_sk", data: { v: 5 }, ifProcessing: "cancel_requeue" });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({
+      ifProcessingApplied: "cancel_requeue",
+      holderConsumerId: "worker-1",
+      deliveryCount: 1,
+      cancelSignaled: false,
     });
-    expect(res.status).toBe(200);
-    res = await post({ id: "msg_sk", data: { v: 3 }, onConflict: "skip" });
-    expect(res.status).toBe(200);
-    expect(await res.json()).toMatchObject({ skipped: true, state: "unacked" });
-    res = await fetch(`${base}/queues/sk/messages/msg_sk/ack`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({}),
-    });
-    expect(res.status).toBe(200);
+    res = await fetch(`${base}/queues/sk/messages/msg_sk`);
+    expect(await res.json()).toMatchObject({ data: { v: 5 }, deliveryCount: 1, state: "ready" });
 
-    // Skip wins over upsert when both are requested.
-    res = await post({ id: "msg_sk_upsert", data: { v: 1 } });
-    expect(res.status).toBe(201);
-    res = await post({
-      id: "msg_sk_upsert",
-      data: { v: 99 },
-      upsert: true,
-      onConflict: "skip",
-    });
-    expect(res.status).toBe(200);
-    expect(await res.json()).toMatchObject({ skipped: true, upserted: false });
-
-    // Unknown policy value is a validation error, not a publish.
-    res = await post({ id: "msg_sk2", data: { v: 1 }, onConflict: "replace" });
+    // Unknown policy value and the removed legacy name are validation
+    // errors, not publishes.
+    res = await post({ id: "msg_sk2", data: { v: 1 }, ifProcessing: "replace" });
+    expect(res.status).toBe(400);
+    res = await post({ id: "msg_sk2", data: { v: 1 }, onConflict: "skip" });
     expect(res.status).toBe(400);
   });
 

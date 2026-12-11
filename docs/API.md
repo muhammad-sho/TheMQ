@@ -80,7 +80,7 @@ so clients can detect support instead of probing errors:
 ```json
 {
   "service": "themq",
-  "version": "3.8.3",
+  "version": "3.9.0",
   "capabilities": {
     "waitForQueues": true,
     "waitForQueuesMatch": true,
@@ -88,9 +88,11 @@ so clients can detect support instead of probing errors:
     "waitForQueuesTimeout": true,
     "deadLetterQueue": true,
     "upsert": true,
+    "publishIfProcessing": true,
     "messageTtl": true,
     "websocketSubscribe": true,
-    "holderCancellation": true
+    "holderCancellation": true,
+    "leaseFencing": true
   },
   "limits": {
     "maxMessageBytes": 1048576,
@@ -149,25 +151,44 @@ curl -s -X POST localhost:3000/queues/orders/messages \
 Body: `id` (**required** — the message key, never generated), `data`
 (required, arbitrary JSON), `ttlMs` (optional delay in ms before the
 message becomes available; `0` = immediately), `upsert` (optional boolean,
-default `false`), `onConflict` (optional `"error"` or `"skip"`, default
-`"error"`).
+default `false`), `ifProcessing` (optional `"error"`, `"skip"`, `"requeue"`,
+or `"cancel_requeue"`, default `"error"`), and `exceptExecutionId`
+(optional execution that must never be asked to cancel; only used with
+`"cancel_requeue"`).
+
+Two independent rules decide what happens when the id already exists
+(`ifProcessing` replaces the pre-3.9.0 `onConflict` field, which is no
+longer accepted):
+
+- **Waiting messages** (`ready`/`delayed`, not yet picked) are governed
+  by `upsert` alone. Without it → `409 CONFLICT`. With `"upsert": true`
+  → `200 OK` with `upserted: true`: updated in place with the new data
+  and TTL, as if freshly published (deliveries reset; the original
+  creation time is kept). A message that stays `ready` keeps its FIFO
+  position; one that moves between `ready` and `delayed` is re-placed
+  by its new availability. Still only one copy ever exists.
+  `ifProcessing` never skips or replaces a waiting message.
+
+- **Processing messages** (`unacked`/leased, currently picked) are
+  governed by `ifProcessing` alone; `upsert` has no effect on them:
+  - `"error"` (default) → `409 CONFLICT` with the lease untouched.
+  - `"skip"` → `200 OK` with `skipped: true` and the message's current
+    `state`, `availableAt`, `createdAt`, and `deliveryCount`. Nothing
+    changes: no counters move and the lease stays intact (its holder
+    can still ack).
+  - `"requeue"` → the lease is settled (acked) and the new data/delay
+    is queued again at a fresh delivery count (`deliveryCount: 0`).
+  - `"cancel_requeue"` → like `"requeue"`, but the delivery count is
+    preserved and the holder is asked to cancel. The response adds
+    `ifProcessingApplied`, `holderConsumerId`, `holderExecutionId`
+    (the saved execution id, or `null`), and `cancelSignaled` (`true`
+    when a connected holder that declared `cancelExecution` was sent
+    a cancel frame; the caller stops the workflow via
+    `holderExecutionId` otherwise).
 
 - New id → `201 Created`: `{id, queue, state, availableAt, createdAt,
-upserted: false, skipped: false, deliveryCount: 0}`.
-- Existing id without `upsert` → `409 CONFLICT`.
-- Existing id with `"upsert": true` → `200 OK` with `upserted: true`: the
-  message is updated in place with the new data and TTL, as if freshly
-  published (deliveries reset; the original creation time is kept). A
-  message that stays `ready` keeps its FIFO position; one that moves
-  between `ready` and `delayed` is re-placed by its new availability.
-  Still only one copy ever exists.
-- Upserting a leased (`unacked`) message → `409 CONFLICT` — ack or requeue
-  it first, exactly like delete and TTL changes.
-- Existing id (queued or leased) with `"onConflict": "skip"` → `200 OK`
-  with `skipped: true` and the message's current `state`, `availableAt`,
-  `createdAt`, and `deliveryCount`. Nothing is changed: no counters move,
-  the ready position stays, and any lease stays intact (its holder can
-  still ack). Use this when a conflict is an expected state, not an error.
+upserted: false, skipped: false, deliveryCount: 0}` — for every
+  `ifProcessing` value.
 - Payloads over `MAX_MESSAGE_BYTES` → `413`.
 - When `MAX_QUEUE_LENGTH` is set, a new id published into a full queue
   → `503 SERVICE_UNAVAILABLE` (retryable); upserting an existing id is

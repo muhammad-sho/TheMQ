@@ -2,7 +2,7 @@
  * Server version advertised by `/capabilities` and the liveness probe.
  * Keep in sync with package.json when releasing.
  */
-export const SERVER_VERSION = "3.8.3";
+export const SERVER_VERSION = "3.9.0";
 
 /** Machine-readable feature set, so clients never have to sniff errors. */
 export const CAPABILITIES = {
@@ -16,8 +16,10 @@ export const CAPABILITIES = {
   waitForQueuesTimeout: true,
   /** Delivery-count cap with a dead-letter queue. */
   deadLetterQueue: true,
-  /** Publish upsert and `onConflict: "skip"`. */
+  /** Publish upsert for waiting messages and `ifProcessing` for leased ones. */
   upsert: true,
+  /** Publish `ifProcessing`: error/skip/requeue/cancel_requeue for leased ids. */
+  publishIfProcessing: true,
   /** Reset a waiting message's TTL. */
   messageTtl: true,
   /** Persistent push consumers over WebSocket. */

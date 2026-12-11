@@ -19,6 +19,7 @@ import {
   buildPublishBody,
   buildRequeueBody,
   leaseFenceFromItem,
+  type PublishIfProcessing,
   type PublishOptions,
 } from "../shared/messages.js";
 import { boolParam, strParam, toDataObject } from "../shared/params.js";
@@ -141,6 +142,73 @@ async function findExecutionForMessage(
   return undefined;
 }
 
+/**
+ * Resolve and validate the n8n API credential needed to stop a holding
+ * execution. Callers invoke this BEFORE settling a lease under a cancel
+ * option, so a missing credential can never leave a settled message
+ * whose holder was never told to stop.
+ */
+async function requireN8nApiBase(
+  context: IExecuteFunctions,
+  itemIndex: number,
+  nodeLabel: string,
+): Promise<string> {
+  const credentials = (await context.getCredentials("n8nApi").catch(() => undefined)) as
+    N8nApiCredentials | undefined;
+  const base = n8nApiBaseUrl(credentials?.baseUrl);
+  if (base === "" || (credentials?.apiKey ?? "").trim() === "") {
+    throw new NodeOperationError(
+      context.getNode(),
+      `Cancel Workflow options require an n8n API credential on this ${nodeLabel} node ` +
+        "(n8n API key + Base URL ending in /api/v1; execution stop, plus read for scan fallback).",
+      { itemIndex },
+    );
+  }
+  return base;
+}
+
+/**
+ * Stop the execution that held a just-settled lease. The saved trigger
+ * execution id is preferred; otherwise executions are scanned for the
+ * holder consumer/run. The calling execution itself is never stopped.
+ * Reporting is honest: `cancelled` is true only when n8n accepted the
+ * stop request (not a guarantee the workflow halted instantly).
+ */
+async function cancelHolderExecution(
+  context: IExecuteFunctions,
+  baseURL: string,
+  input: {
+    messageId: string;
+    queue: string;
+    holderConsumerId: string;
+    savedExecutionId: string;
+    selfExecutionId: string;
+  },
+): Promise<{ holderExecutionId: string | null; cancelled: boolean }> {
+  let target =
+    input.savedExecutionId !== "" && input.savedExecutionId !== input.selfExecutionId
+      ? input.savedExecutionId
+      : undefined;
+  if (target === undefined) {
+    target = await findExecutionForMessage(
+      context,
+      baseURL,
+      input.messageId,
+      input.selfExecutionId,
+      input.queue,
+      input.holderConsumerId,
+    );
+  }
+  if (target === undefined) {
+    context.logger.warn(
+      `TheMQ cancel: no running execution found holding message "${input.messageId}" on queue "${input.queue}"; it may have already finished.`,
+    );
+    return { holderExecutionId: input.savedExecutionId || null, cancelled: false };
+  }
+  const cancelled = await stopExecution(context, baseURL, target);
+  return { holderExecutionId: target, cancelled };
+}
+
 /** Stop one execution; honest false on any failure. */
 async function stopExecution(
   context: IExecuteFunctions,
@@ -184,7 +252,8 @@ export class TheMq implements INodeType {
         required: true,
       },
       {
-        // Optional: needed only for Cancel Workflow options. Stops the
+        // Optional: needed only for Cancel Workflow options (Delete, and
+        // Publish If Processing = Cancel Workflow and Requeue). Stops the
         // execution holding the message through the n8n public API.
         name: "n8nApi",
         required: false,
@@ -259,11 +328,11 @@ export class TheMq implements INodeType {
         default: false,
         displayOptions: { show: { operation: ["publish"] } },
         description:
-          "Update the message in place when the ID already exists (new data and delay), instead of failing with a conflict.",
+          "Update a waiting (ready or delayed, not yet picked) message in place with the new data and delay, instead of failing with a conflict. Leased messages are handled by If Processing below.",
       },
       {
-        displayName: "On Conflict",
-        name: "onConflict",
+        displayName: "If Processing",
+        name: "ifProcessing",
         type: "options",
         default: "error",
         displayOptions: { show: { operation: ["publish"] } },
@@ -271,19 +340,34 @@ export class TheMq implements INodeType {
           {
             name: "Error",
             value: "error",
-            description: "Fail with a conflict error when the ID already exists",
-            action: "Fail on conflict",
+            description:
+              "Fail with a conflict error when the message is currently being processed (leased)",
+            action: "Fail if processing",
           },
           {
             name: "Skip",
             value: "skip",
             description:
-              "Leave the existing message untouched and return its current state with skipped: true",
-            action: "Skip on conflict",
+              "Do nothing: leave the processing message untouched and return its current state with skipped: true",
+            action: "Skip if processing",
+          },
+          {
+            name: "Requeue",
+            value: "requeue",
+            description:
+              "Acknowledge the processing message and queue the new data and delay again with a fresh delivery count",
+            action: "Requeue if processing",
+          },
+          {
+            name: "Cancel Workflow and Requeue",
+            value: "cancel_requeue",
+            description:
+              "Acknowledge the processing message, cancel the workflow holding it, and queue the new data and delay again with the same delivery count. Requires an n8n API credential on this node; never cancels the workflow running this Publish node",
+            action: "Cancel and requeue if processing",
           },
         ],
         description:
-          "Upsert updates waiting messages in place. Leased messages always conflict; choose Skip to leave one untouched.",
+          "What to do only when the existing message is being processed (picked/leased). Waiting messages are governed by Upsert alone: without Upsert they conflict, with Upsert they are updated in place.",
       },
       {
         displayName: "Delay (Ms)",
@@ -408,20 +492,73 @@ export class TheMq implements INodeType {
           }
           const ttlMs = Math.floor(rawTtl);
           const upsert = boolParam(this.getNodeParameter("upsert", i, false));
-          const onConflict = strParam(this.getNodeParameter("onConflict", i, "error"), "error");
-          const response = await publishMessage(
-            this,
-            queue,
-            messageId,
-            data,
-            {
-              ttlMs: ttlMs > 0 ? ttlMs : undefined,
-              upsert,
-              onConflict: onConflict === "skip" ? "skip" : undefined,
-            },
-            { itemIndex: i, operation, queue, messageId },
+          const ifProcessingParam = strParam(
+            this.getNodeParameter("ifProcessing", i, "error"),
+            "error",
           );
-          returnData.push({ json: toDataObject(response) });
+          if (
+            ifProcessingParam !== "error" &&
+            ifProcessingParam !== "skip" &&
+            ifProcessingParam !== "requeue" &&
+            ifProcessingParam !== "cancel_requeue"
+          ) {
+            throw new NodeOperationError(
+              this.getNode(),
+              `Unknown If Processing action "${ifProcessingParam}".`,
+              { itemIndex: i },
+            );
+          }
+          const ifProcessing: PublishIfProcessing = ifProcessingParam;
+          const selfExecutionId = this.getExecutionId();
+          // Cancel-and-requeue on a leased message must be able to stop
+          // the holder, so validate the credential BEFORE publishing
+          // settles anything. (New/waiting messages need no credential
+          // in practice, but selecting the option is the user declaring
+          // that capability is required.)
+          const n8nApiBase =
+            ifProcessing === "cancel_requeue" ? await requireN8nApiBase(this, i, "Publish") : "";
+          const published = toDataObject(
+            await publishMessage(
+              this,
+              queue,
+              messageId,
+              data,
+              {
+                ttlMs: ttlMs > 0 ? ttlMs : undefined,
+                upsert,
+                ifProcessing,
+                ...(ifProcessing === "cancel_requeue" && selfExecutionId !== ""
+                  ? { exceptExecutionId: selfExecutionId }
+                  : {}),
+              },
+              { itemIndex: i, operation, queue, messageId },
+            ),
+          );
+          // The server settled a lease under cancel_requeue and reported
+          // exactly who held it. Stop that execution (never this one);
+          // a WS holder that declared cancelExecution was already asked
+          // by the server (cancelSignaled) and simply finishes here too.
+          if (published["ifProcessingApplied"] === "cancel_requeue") {
+            const savedExecutionId =
+              typeof published["holderExecutionId"] === "string"
+                ? published["holderExecutionId"]
+                : "";
+            const holderConsumerId =
+              typeof published["holderConsumerId"] === "string"
+                ? published["holderConsumerId"]
+                : "";
+            const outcome = await cancelHolderExecution(this, n8nApiBase, {
+              messageId,
+              queue,
+              holderConsumerId,
+              savedExecutionId,
+              selfExecutionId,
+            });
+            published["holderExecutionId"] = outcome.holderExecutionId;
+            published["executionCancelled"] = outcome.cancelled;
+            published["currentWorkflowCancelled"] = false;
+          }
+          returnData.push({ json: published });
         } else if (operation === "ack") {
           let response: IDataObject = {};
           let alreadySettled = false;
@@ -636,18 +773,7 @@ export class TheMq implements INodeType {
             // an n8n API credential on THIS node.
             let holderExecutionId: string | undefined;
             if (processingAction === "cancel_ack" || processingAction === "cancel_requeue") {
-              const n8nApiCredentials = (await this.getCredentials("n8nApi").catch(
-                () => undefined,
-              )) as N8nApiCredentials | undefined;
-              const n8nApiBase = n8nApiBaseUrl(n8nApiCredentials?.baseUrl);
-              if (n8nApiBase === "" || (n8nApiCredentials?.apiKey ?? "").trim() === "") {
-                throw new NodeOperationError(
-                  this.getNode(),
-                  "Cancel Workflow options require an n8n API credential on this Delete node " +
-                    "(n8n API key + Base URL ending in /api/v1; execution stop, plus read for scan fallback).",
-                  { itemIndex: i },
-                );
-              }
+              const n8nApiBase = await requireN8nApiBase(this, i, "Delete");
 
               // Find the holding execution BEFORE settling. Prefer the
               // id the trigger saved in TheMQ (real execution id inside

@@ -359,22 +359,31 @@ return 1
 `;
 
 /**
- * Publish one message, or upsert it when the id already exists (new data
- * and TTL as if freshly published; deliveries reset; createdAt kept).
- * Leased messages are never overwritten: {'LEASED'}.
- * With onConflict=skip, an existing id (leased or not) is left untouched
- * and reported instead: {'SKIPPED', state, availableAt, createdAt,
- * deliveries}. No counters move and no lease changes.
- * An upsert that stays ready keeps its FIFO position; one that moves to
- * delayed (or back) is placed by its new availability.
+ * Publish one message.
+ * Waiting (ready/delayed) existing id: upsert updates data+TTL in place
+ * (deliveries reset, createdAt kept, ready position kept when staying
+ * ready); without upsert it conflicts. Leased (unacked) existing id is
+ * governed only by ifProcessing: error -> {'LEASED'}, skip -> untouched
+ * {'SKIPPED',...}, requeue -> settle the lease and queue the new
+ * data/delay at delivery count 0, cancel_requeue -> same while keeping
+ * the delivery count (the caller stops the holder workflow). Because
+ * cancel_requeue preserves the count it shares the requeue operation's
+ * dead-letter cap: at the cap the new data dead-letters instead
+ * ({'DLQ',...}); plain requeue resets to 0 and never reaches the cap.
  * When maxQueueLength > 0 and the queue already holds that many messages
  * (ready + delayed + unacked), a new id is rejected: {'FULL'}.
- * KEYS: registry, meta, ready, delayed, msg, unacked
- * ARGV: queue, id, dataJson, availableAt, now, upsert, onConflict, maxQueueLength
- * Returns {'OK', state, upserted, createdAt} | {'CONFLICT'} | {'LEASED'} |
- * {'FULL'} | {'SKIPPED', state, availableAt, createdAt, deliveries}.
+ * KEYS: registry, meta, ready, delayed, msg, unacked,
+ *       dlqRegistry, dlqMeta, dlqReady ('' disables DLQ handling)
+ * ARGV: queue, id, dataJson, availableAt, now, upsert, ifProcessing,
+ *       maxQueueLength, pendPrefix, maxAttempts, dlqQueue('' = disabled),
+ *       dlqMsgPrefix
+ * Returns {'OK', state, upserted, createdAt, deliveries, applied,
+ * holderConsumer, holderExecution} | {'CONFLICT'} | {'LEASED'} |
+ * {'FULL'} | {'SKIPPED', state, availableAt, createdAt, deliveries} |
+ * {'DLQ', deliveries, applied, holderConsumer, holderExecution,
+ *  createdAt, now}.
  */
-export const PUBLISH_SCRIPT = `${META_HELPERS}${WAITING_HELPERS}
+export const PUBLISH_SCRIPT = `${META_HELPERS}${DEAD_LETTER_HELPER}${WAITING_HELPERS}
 if redis.call('SISMEMBER', KEYS[1], ARGV[1]) == 0 then
   redis.call('SADD', KEYS[1], ARGV[1])
 end
@@ -396,15 +405,67 @@ if exists == 0 then
     end
   end
 else
-  if ARGV[7] == 'skip' then
-    return skipped()
-  end
-  if ARGV[6] ~= '1' then
-    return {'CONFLICT'}
-  end
   local current = redis.call('HGET', KEYS[5], 'state')
   if current == 'unacked' then
-    return {'LEASED'}
+    -- Leased = being processed. Only ifProcessing governs this state;
+    -- upsert never touches a lease.
+    local policy = ARGV[7]
+    if policy == 'skip' then
+      return skipped()
+    end
+    if policy ~= 'requeue' and policy ~= 'cancel_requeue' then
+      return {'LEASED'}
+    end
+    -- Settle the lease and queue the new data/delay. 'requeue' starts
+    -- at a fresh delivery count; 'cancel_requeue' keeps it (the caller
+    -- stops the holding workflow and reports both holder fields).
+    local holder = redis.call('HGET', KEYS[5], 'consumer') or ''
+    local holderExecution = redis.call('HGET', KEYS[5], 'executionId') or ''
+    local deliveries = tonumber(redis.call('HGET', KEYS[5], 'deliveries')) or 0
+    local keptCreatedAt = redis.call('HGET', KEYS[5], 'createdAt') or ARGV[5]
+    redis.call('ZREM', KEYS[6], ARGV[2])
+    if holder ~= '' then
+      redis.call('SREM', ARGV[9] .. holder .. '${PENDING_SUFFIX}', ARGV[2])
+    end
+    local nextDeliveries = deliveries
+    if policy == 'requeue' then nextDeliveries = 0 end
+    -- Dead-letter cap, shared with REQUEUE_SCRIPT: only cancel_requeue
+    -- can reach it (its count is preserved). Store the replacement
+    -- payload first so a DLQ copy carries the new data.
+    local maxAttempts = tonumber(ARGV[10]) or 0
+    local dlqQueue = ARGV[11]
+    if policy == 'cancel_requeue' and maxAttempts > 0 and deliveries >= maxAttempts
+        and dlqQueue ~= '' and ARGV[1] ~= dlqQueue then
+      redis.call('HSET', KEYS[5], 'data', ARGV[3])
+      local outcome = dead_letter(KEYS[5], ARGV[2], ARGV[1], KEYS[2], KEYS[7], KEYS[8], KEYS[9],
+        dlqQueue, ARGV[12], ARGV[5])
+      if outcome == 'MOVED' then
+        return {'DLQ', deliveries, policy, holder, holderExecution, keptCreatedAt, ARGV[5]}
+      end
+      if outcome == 'REQUEUED' then
+        -- A leased DLQ copy parked this one in delayed; place it on the
+        -- publish terms instead (the explicit-delay path of REQUEUE_SCRIPT).
+        redis.call('ZREM', KEYS[4], ARGV[2])
+        local parkedState = place_waiting(KEYS[3], KEYS[4], ARGV[2], ARGV[4], ARGV[5])
+        redis.call('HSET', KEYS[5],
+          'state', parkedState, 'consumer', '', 'deliveries', nextDeliveries,
+          'availableAt', ARGV[4], 'visibleAt', 0, 'updatedAt', ARGV[5], 'waitSince', 0,
+          'executionId', '')
+        redis.call('HINCRBY', KEYS[2], 'requeued', 1)
+        return {'OK', parkedState, 1, keptCreatedAt, nextDeliveries, policy, holder, holderExecution}
+      end
+    end
+    local leasedState = place_waiting(KEYS[3], KEYS[4], ARGV[2], ARGV[4], ARGV[5])
+    redis.call('HSET', KEYS[5],
+      'id', ARGV[2], 'queue', ARGV[1], 'data', ARGV[3], 'state', leasedState,
+      'consumer', '', 'deliveries', nextDeliveries, 'availableAt', ARGV[4], 'visibleAt', 0,
+      'updatedAt', ARGV[5], 'waitSince', 0, 'executionId', '')
+    redis.call('HINCRBY', KEYS[2], 'requeued', 1)
+    return {'OK', leasedState, 1, keptCreatedAt, nextDeliveries, policy, holder, holderExecution}
+  end
+  -- Waiting (ready/delayed): only upsert updates it, in place below.
+  if ARGV[6] ~= '1' then
+    return {'CONFLICT'}
   end
   upserted = 1
 end
@@ -444,7 +505,7 @@ else
   redis.call('HSET', KEYS[5], 'createdAt', ARGV[5])
 end
 redis.call('HINCRBY', KEYS[2], upserted == 1 and 'updated' or 'published', 1)
-return {'OK', state, upserted, createdAt}
+return {'OK', state, upserted, createdAt, 0, '', '', ''}
 `;
 
 /**

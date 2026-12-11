@@ -664,6 +664,47 @@ describe("persistent consumers (WebSocket subscribe)", () => {
     ws.close();
   });
 
+  it("signals a cancel when publish replaces a leased message with cancel_requeue", async () => {
+    await declareQueue("publish-cancel-requeue");
+    const { ws, nextFrame } = openConsumer(base, "publish-cancel-requeue");
+    await waitOpen(ws);
+    ws.send(
+      JSON.stringify({
+        action: "hello",
+        consumerId: "c1",
+        prefetch: 5,
+        cancelExecution: true,
+      }),
+    );
+    await nextFrame();
+
+    const { id } = await publish("publish-cancel-requeue", { data: { v: 1 } });
+    await expect(nextFrame()).resolves.toMatchObject({ type: "message", id });
+
+    const replaced = await fetch(`${base}/queues/publish-cancel-requeue/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id, data: { v: 2 }, ifProcessing: "cancel_requeue" }),
+    });
+    expect(replaced.status).toBe(200);
+    expect(await replaced.json()).toMatchObject({
+      ifProcessingApplied: "cancel_requeue",
+      holderConsumerId: "c1",
+      deliveryCount: 1,
+      cancelSignaled: true,
+    });
+
+    // The replacement is ready again immediately, so a redelivery frame
+    // may arrive around the cancel frame; scan past it.
+    let frame: ServerFrame | undefined;
+    for (let i = 0; i < 5; i += 1) {
+      frame = await nextFrame();
+      if (frame.type === "cancel") break;
+    }
+    expect(frame).toMatchObject({ type: "cancel", id, deliveryCount: 1 });
+    ws.close();
+  });
+
   it("does not signal a holder that did not advertise cancelExecution", async () => {
     await declareQueue("no-cancel");
     const { ws, nextFrame } = openConsumer(base, "no-cancel");

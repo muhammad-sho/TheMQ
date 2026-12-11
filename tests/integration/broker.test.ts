@@ -172,61 +172,213 @@ describe("broker publish/consume/ack", () => {
     expect((await system.broker.getQueue("q")).ready).toBe(1);
   });
 
-  it("upsert on a leased message conflicts like delete and TTL changes", async () => {
+  it("upsert alone on a leased message conflicts; leased needs ifProcessing", async () => {
     await system.broker.publish("q", { v: 1 }, { id: "msg_lease" });
     await system.broker.consume("q", { consumerId: "c1" });
     await expectCode(
       system.broker.publish("q", { v: 2 }, { id: "msg_lease", upsert: true }),
       "CONFLICT",
     );
+    await expectCode(
+      system.broker.publish("q", { v: 2 }, { id: "msg_lease", ifProcessing: "error" }),
+      "CONFLICT",
+    );
+    // Nothing was settled or replaced by either attempt.
+    const held = await system.broker.getMessage("q", "msg_lease");
+    expect(held).toMatchObject({ state: "unacked", data: { v: 1 }, consumerId: "c1" });
   });
 
-  it("skips on an existing ready message without changing it", async () => {
-    const first = await system.broker.publish("q", { v: 1 }, { id: "msg_skip" });
-    const before = await system.broker.getQueue("q");
-    const skipped = await system.broker.publish(
+  it("ifProcessing never skips or replaces a waiting message", async () => {
+    // The reported bug: skip must not swallow a delayed (not leased)
+    // duplicate. Waiting messages are governed by upsert alone.
+    await system.broker.publish("q", { v: 1 }, { id: "msg_wait", ttlMs: 60_000 });
+    for (const policy of ["skip", "requeue", "cancel_requeue"] as const) {
+      await expectCode(
+        system.broker.publish("q", { v: 2 }, { id: "msg_wait", ifProcessing: policy }),
+        "CONFLICT",
+      );
+    }
+    const waiting = await system.broker.getMessage("q", "msg_wait");
+    expect(waiting).toMatchObject({ state: "delayed", data: { v: 1 }, deliveryCount: 0 });
+    // With upsert, the waiting message is updated in place and no
+    // leased policy applies.
+    const updated = await system.broker.publish(
       "q",
       { v: 2 },
-      { id: "msg_skip", onConflict: "skip" },
+      { id: "msg_wait", ttlMs: 0, upsert: true, ifProcessing: "skip" },
     );
-    expect(skipped).toMatchObject({
-      skipped: true,
-      upserted: false,
-      state: "ready",
-      deliveryCount: 0,
-    });
-    expect(skipped.createdAt).toBe(first.createdAt);
-    // Untouched: same data, same depths, no counter movement.
-    expect((await system.broker.getMessage("q", "msg_skip")).data).toEqual({ v: 1 });
-    expect(await system.broker.getQueue("q")).toMatchObject({
-      ready: before.ready,
-      published: before.published,
-    });
-    const consumed = await system.broker.consume("q", { consumerId: "c1", count: 5 });
-    expect(consumed.messages.map((m) => m.id)).toEqual(["msg_skip"]);
+    expect(updated).toMatchObject({ upserted: true, skipped: false, state: "ready" });
+    expect(updated.ifProcessingApplied).toBeUndefined();
+    expect((await system.broker.getMessage("q", "msg_wait")).data).toEqual({ v: 2 });
   });
 
-  it("skips on a leased message and leaves the lease intact", async () => {
+  it("upsert wins for waiting messages even when ifProcessing is set", async () => {
+    await system.broker.publish("q", { v: 1 }, { id: "msg_wait_up" });
+    const updated = await system.broker.publish(
+      "q",
+      { v: 2 },
+      { id: "msg_wait_up", upsert: true, ifProcessing: "requeue" },
+    );
+    expect(updated).toMatchObject({ upserted: true, skipped: false, deliveryCount: 0 });
+    expect(updated.ifProcessingApplied).toBeUndefined();
+  });
+
+  it("skips only a leased message and leaves the lease intact", async () => {
     await system.broker.publish("q", { v: 1 }, { id: "msg_skipl" });
     await system.broker.consume("q", { consumerId: "c1" });
-    const skipped = await system.broker.publish(
-      "q",
-      { v: 2 },
-      { id: "msg_skipl", onConflict: "skip" },
-    );
-    expect(skipped).toMatchObject({ skipped: true, state: "unacked" });
+    for (const extra of [{}, { upsert: true }] as const) {
+      const skipped = await system.broker.publish(
+        "q",
+        { v: 2 },
+        { id: "msg_skipl", ifProcessing: "skip", ...extra },
+      );
+      expect(skipped).toMatchObject({ skipped: true, upserted: false, state: "unacked" });
+    }
     // The message still acks afterwards: nothing was disturbed.
+    const held = await system.broker.getMessage("q", "msg_skipl");
+    expect(held).toMatchObject({ state: "unacked", data: { v: 1 }, consumerId: "c1" });
     await system.broker.ack("q", "msg_skipl");
     expect((await system.broker.getQueue("q")).unacked).toBe(0);
   });
 
-  it("skips on a missing id by publishing normally", async () => {
-    const created = await system.broker.publish(
+  it("ifProcessing on a missing id publishes normally", async () => {
+    for (const [id, policy] of [
+      ["msg_new_skip", "skip"],
+      ["msg_new_req", "requeue"],
+      ["msg_new_creq", "cancel_requeue"],
+    ] as const) {
+      const created = await system.broker.publish("q", { v: 1 }, { id, ifProcessing: policy });
+      expect(created).toMatchObject({ skipped: false, upserted: false, state: "ready" });
+      expect(created.ifProcessingApplied).toBeUndefined();
+    }
+  });
+
+  it("requeue ifProcessing settles the lease with new data at a fresh delivery count", async () => {
+    const first = await system.broker.publish("q", { v: 1 }, { id: "msg_req" });
+    await system.broker.consume("q", { consumerId: "c1" });
+    await system.broker.setExecutionId("q", "msg_req", "exec-9", "c1");
+    const before = await system.broker.getQueue("q");
+    const replaced = await system.broker.publish(
       "q",
-      { v: 1 },
-      { id: "msg_skipnew", onConflict: "skip" },
+      { v: 2 },
+      { id: "msg_req", ifProcessing: "requeue" },
     );
-    expect(created).toMatchObject({ skipped: false, upserted: false, state: "ready" });
+    expect(replaced).toMatchObject({
+      upserted: true,
+      skipped: false,
+      state: "ready",
+      deliveryCount: 0,
+      ifProcessingApplied: "requeue",
+      holderConsumerId: "c1",
+      holderExecutionId: "exec-9",
+    });
+    expect(replaced.createdAt).toBe(first.createdAt);
+    const waiting = await system.broker.getMessage("q", "msg_req");
+    expect(waiting).toMatchObject({
+      state: "ready",
+      data: { v: 2 },
+      deliveryCount: 0,
+      consumerId: null,
+      executionId: null,
+    });
+    const stats = await system.broker.getQueue("q");
+    expect(stats.unacked).toBe(before.unacked - 1);
+    expect(stats.requeued).toBe(before.requeued + 1);
+    // Fresh count: the next delivery is a first delivery again.
+    const consumed = await system.broker.consume("q", { consumerId: "c2" });
+    expect(consumed.messages).toHaveLength(1);
+    expect(consumed.messages[0]).toMatchObject({ deliveryCount: 1, redelivered: false });
+    expect(consumed.messages[0]?.data).toEqual({ v: 2 });
+  });
+
+  it("requeue ifProcessing honors the new delay", async () => {
+    await system.broker.publish("q", { v: 1 }, { id: "msg_req_delay" });
+    await system.broker.consume("q", { consumerId: "c1" });
+    const replaced = await system.broker.publish(
+      "q",
+      { v: 2 },
+      { id: "msg_req_delay", ttlMs: 60_000, ifProcessing: "requeue" },
+    );
+    expect(replaced).toMatchObject({ state: "delayed", deliveryCount: 0 });
+    expect((await system.broker.consume("q", { consumerId: "c1" })).messages).toHaveLength(0);
+  });
+
+  it("cancel_requeue ifProcessing preserves the delivery count and reports the holder", async () => {
+    await system.broker.publish("q", { v: 1 }, { id: "msg_creq" });
+    await system.broker.consume("q", { consumerId: "c1" });
+    await system.broker.requeue("q", "msg_creq");
+    await system.broker.consume("q", { consumerId: "c1" });
+    const held = await system.broker.getMessage("q", "msg_creq");
+    expect(held.deliveryCount).toBe(2);
+    await system.broker.setExecutionId("q", "msg_creq", "exec-7", "c1");
+    const replaced = await system.broker.publish(
+      "q",
+      { v: 2 },
+      { id: "msg_creq", ttlMs: 60_000, ifProcessing: "cancel_requeue" },
+    );
+    expect(replaced).toMatchObject({
+      state: "delayed",
+      deliveryCount: 2,
+      ifProcessingApplied: "cancel_requeue",
+      holderConsumerId: "c1",
+      holderExecutionId: "exec-7",
+    });
+    const waiting = await system.broker.getMessage("q", "msg_creq");
+    expect(waiting).toMatchObject({
+      state: "delayed",
+      data: { v: 2 },
+      deliveryCount: 2,
+      consumerId: null,
+    });
+    // Same count preserved: promoting the delay (without an upsert,
+    // which would reset the count) redelivers at count+1.
+    await system.broker.setMessageTtl("q", "msg_creq", 0);
+    const consumed = await system.broker.consume("q", { consumerId: "c2" });
+    expect(consumed.messages[0]).toMatchObject({ deliveryCount: 3, redelivered: true });
+  });
+
+  it("cancel_requeue at the delivery cap dead-letters the new data; requeue resets past it", async () => {
+    await closeTestBroker(system);
+    system = await buildTestBroker(uniquePrefix("pub-dlq"), {
+      MAX_DELIVERY_ATTEMPTS: "1",
+      DEAD_LETTER_QUEUE: "dead",
+    });
+    await system.broker.publish("q", { v: 1 }, { id: "msg_cap" });
+    await system.broker.consume("q", { consumerId: "c1" });
+    await system.broker.setExecutionId("q", "msg_cap", "exec-cap", "c1");
+    const moved = await system.broker.publish(
+      "q",
+      { v: 2 },
+      { id: "msg_cap", ifProcessing: "cancel_requeue" },
+    );
+    expect(moved).toMatchObject({
+      deadLettered: true,
+      deadLetterQueue: "dead",
+      deadLetteredId: "q:msg_cap",
+      deliveryCount: 1,
+      ifProcessingApplied: "cancel_requeue",
+      holderConsumerId: "c1",
+      holderExecutionId: "exec-cap",
+    });
+    await expectCode(system.broker.getMessage("q", "msg_cap"), "NOT_FOUND");
+    expect(await system.broker.getMessage("dead", "q:msg_cap")).toMatchObject({
+      data: { v: 2 },
+      deliveryCount: 1,
+      state: "ready",
+    });
+    expect((await system.broker.getQueue("q")).deadLettered).toBe(1);
+
+    // Plain requeue resets the count, so the cap never applies to it.
+    await system.broker.publish("q", { v: 3 }, { id: "msg_fresh" });
+    await system.broker.consume("q", { consumerId: "c1" });
+    const replaced = await system.broker.publish(
+      "q",
+      { v: 4 },
+      { id: "msg_fresh", ifProcessing: "requeue" },
+    );
+    expect(replaced.deadLettered).toBeUndefined();
+    expect(replaced).toMatchObject({ state: "ready", deliveryCount: 0 });
+    expect((await system.broker.getQueue("q")).deadLettered).toBe(1);
   });
 
   it("shares work across competing consumers without duplicates", async () => {

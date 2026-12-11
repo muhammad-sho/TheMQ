@@ -81,9 +81,9 @@ function hintForCode(code: string, operation: string, message: string): string {
     case "CONFLICT":
       if (operation === "publish") {
         if (/unacked|lease/i.test(message)) {
-          return "The message is leased to a consumer. Set On Conflict to Skip, or wait for the lease to settle.";
+          return "The message is being processed (leased). Set If Processing to Skip, Requeue, or Cancel Workflow and Requeue, or wait for the lease to settle.";
         }
-        return "A message with this ID already exists. Enable Upsert to update it, or set On Conflict to Skip.";
+        return "A waiting message with this ID already exists. Enable Upsert to update it in place. (If Processing applies only to leased messages.)";
       }
       if (operation === "ack") {
         return "The message is not leased. It may already be settled, or never picked up yet.";

@@ -20,10 +20,28 @@ export function registerMessageRoutes(app: AppInstance, services: ApiServices): 
       id: input.id,
       ...(input.ttlMs !== undefined ? { ttlMs: input.ttlMs } : {}),
       ...(input.upsert === true ? { upsert: true } : {}),
-      ...(input.onConflict === "skip" ? { onConflict: "skip" as const } : {}),
+      ...(input.ifProcessing !== "error" ? { ifProcessing: input.ifProcessing } : {}),
     });
-    // 201 for a new message, 200 when an existing id was updated or skipped.
-    return reply.status(published.upserted || published.skipped ? 200 : 201).send({ ...published });
+    // cancel_requeue settled a lease: ask a cancellable holder (one that
+    // declared cancelExecution) to stop its workflow. Best-effort and
+    // reported honestly as cancelSignaled; WS triggers that cannot act
+    // on it are stopped by the caller via holderExecutionId instead.
+    const cancelSignaled =
+      published.ifProcessingApplied === "cancel_requeue"
+        ? subscriptions.notifyCancel(
+            params.queue,
+            published.holderConsumerId ?? null,
+            input.id,
+            published.deliveryCount,
+            input.exceptExecutionId,
+          )
+        : undefined;
+    // 201 for a new message, 200 when an existing id was updated,
+    // replaced (ifProcessing requeue/cancel_requeue), or skipped.
+    const replaced = published.ifProcessingApplied !== undefined;
+    return reply
+      .status(published.upserted || published.skipped || replaced ? 200 : 201)
+      .send({ ...published, ...(cancelSignaled !== undefined ? { cancelSignaled } : {}) });
   });
 
   app.post("/queues/:queue/consume", async (request) => {

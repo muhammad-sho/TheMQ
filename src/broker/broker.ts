@@ -61,20 +61,24 @@ export interface PublishOptions {
   /** Delay before the message becomes available (ms from now). */
   ttlMs?: number | undefined;
   /**
-   * Update in place when the id already exists. Without this, duplicates
-   * conflict. Leased messages always conflict, even with upsert.
+   * Update a waiting (ready/delayed) message in place with new data and
+   * TTL. Without this, waiting duplicates conflict. Leased messages are
+   * governed by `ifProcessing`, not by upsert.
    */
   upsert?: boolean | undefined;
   /**
-   * What to do when the id already exists (queued or leased): `'error'`
-   * rejects with 409, `'skip'` leaves the message untouched and reports
-   * its current state instead.
+   * What to do only when the existing message is currently leased:
+   * `'error'` (default) rejects with 409, `'skip'` leaves it untouched,
+   * `'requeue'` settles the lease and queues the new data/delay at a
+   * fresh delivery count, `'cancel_requeue'` does the same while
+   * preserving the delivery count (the caller stops the holder; at the
+   * delivery cap the new data dead-letters instead, like `requeue`).
    */
-  onConflict?: PublishConflictPolicy | undefined;
+  ifProcessing?: PublishIfProcessing | undefined;
 }
 
-/** Conflict policy for publish-with-existing-id. */
-type PublishConflictPolicy = "error" | "skip";
+/** Publish policy for an existing message that is currently leased. */
+type PublishIfProcessing = "error" | "skip" | "requeue" | "cancel_requeue";
 
 export interface PublishedMessage {
   id: string;
@@ -84,10 +88,25 @@ export interface PublishedMessage {
   createdAt: number;
   /** True when an existing message was updated instead of created. */
   upserted: boolean;
-  /** True when an existing message was left untouched (onConflict: skip). */
+  /** True when a leased message was left untouched (ifProcessing: skip). */
   skipped: boolean;
-  /** Deliveries so far (0 for new/upserted, current count when skipped). */
+  /** Deliveries so far (0 for new/upserted/requeue, preserved for cancel_requeue, current when skipped). */
   deliveryCount: number;
+  /** Which leased-message policy was applied, when one was. */
+  ifProcessingApplied?: "requeue" | "cancel_requeue" | undefined;
+  /** Consumer that held the lease settled by requeue/cancel_requeue. */
+  holderConsumerId?: string | undefined;
+  /** Execution id saved for that lease, when one was saved. */
+  holderExecutionId?: string | null | undefined;
+  /**
+   * True when cancel_requeue preserved a delivery count already at the
+   * configured cap: the new data dead-lettered instead of requeueing
+   * (the holder is still reported for cancellation).
+   */
+  deadLettered?: boolean | undefined;
+  /** Dead-letter queue name and message id, present on a DLQ move. */
+  deadLetterQueue?: string | undefined;
+  deadLetteredId?: string | undefined;
 }
 
 export interface ConsumeOptions {
@@ -374,7 +393,7 @@ export class BrokerService {
   ) {
     this.register("themqDeclare", DECLARE_SCRIPT, 2);
     this.register("themqDeleteQueue", DELETE_QUEUE_SCRIPT, 6);
-    this.register("themqPublish", PUBLISH_SCRIPT, 6);
+    this.register("themqPublish", PUBLISH_SCRIPT, 9);
     this.register("themqConsume", CONSUME_SCRIPT, 10);
     this.register("themqAck", ACK_SCRIPT, 3);
     this.register("themqRequeue", REQUEUE_SCRIPT, 8);
@@ -683,6 +702,7 @@ export class BrokerService {
     const now = Date.now();
     const availableAt = now + ttlMs;
     const id = opts.id;
+    const dlq = deadLetterKeys(this.options.prefix, this.options.deadLetterQueue);
     let reply: unknown;
     try {
       reply = await this.call("themqPublish", [
@@ -692,14 +712,21 @@ export class BrokerService {
         keys.delayed,
         messageKey(keys, id),
         keys.unacked,
+        dlq?.registry ?? "",
+        dlq?.meta ?? "",
+        dlq?.ready ?? "",
         queue,
         id,
         dataJson,
         availableAt,
         now,
         opts.upsert === true ? 1 : 0,
-        opts.onConflict === "skip" ? "skip" : "error",
+        opts.ifProcessing ?? "error",
         this.options.maxQueueLength,
+        keys.pendingPrefix,
+        this.options.maxDeliveryAttempts,
+        this.options.deadLetterQueue ?? "",
+        dlq?.messagePrefix ?? "",
       ]);
     } catch (err) {
       throw classifyBackendError(err, "publish message");
@@ -730,6 +757,41 @@ export class BrokerService {
         deliveryCount: asNumber(parts[4], "publish"),
       };
     }
+    if (status === "DLQ") {
+      // cancel_requeue at the delivery cap: the replacement payload
+      // dead-lettered (ready in the DLQ, like a capped requeue) and the
+      // holder is still reported so the caller can cancel its workflow.
+      const applied = asString(parts[2] ?? "", "publish");
+      if (applied !== "cancel_requeue") {
+        throw ApiError.internal("Unexpected reply from publish.");
+      }
+      const holderExecutionId = asString(parts[4] ?? "", "publish");
+      this.notifyChanged(queue);
+      if (this.options.deadLetterQueue !== undefined) {
+        this.notifyChanged(this.options.deadLetterQueue);
+      }
+      return {
+        id,
+        queue,
+        // The DLQ copy is ready, mirroring the requeue operation's DLQ reply.
+        state: "ready" as MessageState,
+        availableAt: asNumber(parts[6] ?? now, "publish"),
+        createdAt: asNumber(parts[5], "publish"),
+        upserted: true,
+        skipped: false,
+        deliveryCount: asNumber(parts[1], "publish"),
+        ifProcessingApplied: "cancel_requeue" as const,
+        holderConsumerId: asString(parts[3] ?? "", "publish"),
+        holderExecutionId: holderExecutionId === "" ? null : holderExecutionId,
+        deadLettered: true,
+        ...(this.options.deadLetterQueue !== undefined
+          ? {
+              deadLetterQueue: this.options.deadLetterQueue,
+              deadLetteredId: deadLetterDestId(queue, id),
+            }
+          : {}),
+      };
+    }
     if (status === "CONFLICT") {
       throw new ApiError("CONFLICT", `Message '${id}' already exists.`, {
         resource: { type: "message", id, queue },
@@ -742,8 +804,30 @@ export class BrokerService {
     if (!isMessageState(state)) throw ApiError.internal("Unexpected reply from publish.");
     const upserted = asNumber(parts[2], "publish") === 1;
     const createdAt = asNumber(parts[3], "publish");
+    const deliveryCount = asNumber(parts[4] ?? 0, "publish");
+    const appliedRaw = parts[5] === undefined ? "" : asString(parts[5], "publish");
+    const ifProcessingApplied =
+      appliedRaw === "requeue" || appliedRaw === "cancel_requeue" ? appliedRaw : undefined;
+    const holderConsumerId = parts[6] === undefined ? "" : asString(parts[6], "publish");
+    const holderExecutionId = parts[7] === undefined ? "" : asString(parts[7], "publish");
     this.notifyChanged(queue);
-    return { id, queue, state, availableAt, createdAt, upserted, skipped: false, deliveryCount: 0 };
+    return {
+      id,
+      queue,
+      state,
+      availableAt,
+      createdAt,
+      upserted,
+      skipped: false,
+      deliveryCount,
+      ...(ifProcessingApplied !== undefined
+        ? {
+            ifProcessingApplied,
+            holderConsumerId,
+            holderExecutionId: holderExecutionId === "" ? null : holderExecutionId,
+          }
+        : {}),
+    };
   }
 
   async getMessage(queue: string, id: string): Promise<BrokerMessage> {

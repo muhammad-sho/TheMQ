@@ -114,15 +114,22 @@ describe("broker schemas", () => {
     expect(publishMessageSchema.safeParse({ data: {}, ttlMs: -1 }).success).toBe(false);
   });
 
-  it("defaults onConflict to error and only accepts error or skip", () => {
+  it("defaults ifProcessing to error and only accepts its four policies", () => {
     const parsed = publishMessageSchema.safeParse({ id: "msg_1", data: {} });
     expect(parsed.success).toBe(true);
-    if (parsed.success) expect(parsed.data.onConflict).toBe("error");
+    if (parsed.success) expect(parsed.data.ifProcessing).toBe("error");
+    for (const policy of ["error", "skip", "requeue", "cancel_requeue"]) {
+      expect(
+        publishMessageSchema.safeParse({ id: "msg_1", data: {}, ifProcessing: policy }).success,
+      ).toBe(true);
+    }
+    expect(
+      publishMessageSchema.safeParse({ id: "msg_1", data: {}, ifProcessing: "replace" }).success,
+    ).toBe(false);
+    // The old name is gone: strict bodies reject it instead of silently
+    // applying skip to waiting messages.
     expect(
       publishMessageSchema.safeParse({ id: "msg_1", data: {}, onConflict: "skip" }).success,
-    ).toBe(true);
-    expect(
-      publishMessageSchema.safeParse({ id: "msg_1", data: {}, onConflict: "replace" }).success,
     ).toBe(false);
   });
 

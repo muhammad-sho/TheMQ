@@ -165,7 +165,7 @@ while any pending message's `data` key/path equals **Match Value**:
 With a match key, the node sends `waitForQueues` object entries
 `{queue, match:{key, value}}` / `{queue, match:{key, valueFrom}}`;
 otherwise comma-separated queue names. Source id/data unchanged. FIFO,
-self-queue rejection, `laterMessageNode`, message id, `onConflict`,
+self-queue rejection, `laterMessageNode`, message id, `ifProcessing`,
 and `dependencyTimedOut` output are preserved.
 
 This option requires a TheMQ server with dependency-gate support
@@ -255,11 +255,28 @@ extra wiring.
 
 **Publish options**
 
-- **Upsert** — update the existing ID in place with new data and delay instead
-  of failing with a conflict.
-- **On Conflict → Skip** — leave the existing message untouched and return its
-  current state with `skipped: true` instead of failing. Works for queued and
-  leased messages.
+- **Upsert** — update a _waiting_ message (ready or delayed, not yet picked)
+  in place with the new data and delay instead of failing with a conflict.
+  This is the only rule for waiting messages: without Upsert they conflict,
+  even if **If Processing** is set.
+- **If Processing** — what to do only when the existing message is currently
+  being processed (leased). It never skips or replaces a waiting message:
+  - **Error** (default) — fail with a conflict error; nothing changes.
+  - **Skip** — do nothing; return the current state with `skipped: true`
+    and leave the lease intact.
+  - **Requeue** — acknowledge the processing message and queue the new data
+    and delay again with a fresh delivery count.
+  - **Cancel Workflow and Requeue** — acknowledge the processing message,
+    cancel the workflow holding it (never the workflow running this Publish
+    node), and queue the new data and delay again with the **same** delivery
+    count. Needs an **n8n API** credential on this Publish node (same
+    credential as Delete cancellation); it is checked before anything is
+    published. Output adds `ifProcessingApplied`, `holderConsumerId`,
+    `holderExecutionId`, `executionCancelled`, and
+    `currentWorkflowCancelled: false`.
+
+Non-default **If Processing** values need a TheMQ server with
+`publishIfProcessing` support (**3.9.0+**); older servers reject the field.
 
 **Requeue details**
 
@@ -284,27 +301,33 @@ immediately. Empty options requeue with the original details.
 `{"skipped": true, "state": "not_exist"}` instead of failing with a 404. Choose
 **Error** to keep the old NOT_FOUND behavior.
 
-**How cancellation reaches the other workflow.** The **Delete node does
-everything**. The trigger is a normal n8n node too:
+**How cancellation reaches the other workflow.** The **settling node does
+everything** (Delete cancel options, and Publish **Cancel Workflow and
+Requeue**). The trigger is a normal n8n node too:
 
 - n8n calls its `execute` inside the holding execution. There, `$execution.id`
   / `this.getExecutionId()` is the **real execution id**.
 - The trigger passes `executionId` through in its output and saves it back to
   TheMQ on the held message (`POST /queues/{q}/messages/{id}/execution`).
-- Delete reads `holder.executionId`; **no n8n execution scan is needed**. The
-  trigger owns saving it; Delete falls back to scanning n8n for `messageId`
-  only if nothing was saved.
+- Delete reads `holder.executionId`; Publish reads it from the publish
+  response (`holderExecutionId`). **No n8n execution scan is needed** when an
+  id was saved. The trigger owns saving it; both operations fall back to
+  scanning n8n for `messageId` (matched by holder consumer id) only if
+  nothing was saved.
 
-1. On **this Delete node**, add an **n8n API** credential (API key +
-   Base URL ending in `/api/v1`; `execution:stop`, plus `execution:read`
-   only if using the scan fallback). No n8n API credential is needed on
-   the trigger.
-2. Delete settles the message (ack or requeue) **without cancelling itself**.
-3. Delete calls `POST /api/v1/executions/{holderExecutionId}/stop`.
+1. On **this node** (Delete, or Publish with Cancel Workflow and Requeue),
+   add an **n8n API** credential (API key + Base URL ending in `/api/v1`;
+   `execution:stop`, plus `execution:read` only if using the scan fallback).
+   No n8n API credential is needed on the trigger.
+2. The node settles the message **without cancelling itself**.
+3. The node calls `POST /api/v1/executions/{holderExecutionId}/stop`.
 
 Outputs `holderExecutionId`, `executionCancelled`, `currentWorkflowCancelled:
 false`. `executionCancelled` means n8n accepted stop, not a guaranteed
-rollback. No holding execution → refuse before settling.
+rollback. For Delete, no holding execution → refuse before settling. For
+Publish, the server reports exactly which lease was settled, so the node
+stops that holder (or honestly reports `executionCancelled: false` when it
+already finished or is this execution itself).
 
 ## Examples
 

@@ -20,17 +20,28 @@ export const publishMessageSchema = z
     /** Delay before the message becomes available (ms from now). */
     ttlMs: z.number().int().min(0).max(TTL_MAX_MS).optional(),
     /**
-     * Update the message in place when the id already exists (new data
-     * and TTL, as if freshly published). Without this, duplicates
-     * conflict with 409. Leased messages always conflict.
+     * Update a waiting (ready/delayed) message in place when the id
+     * already exists (new data and TTL, as if freshly published).
+     * Without this, waiting duplicates conflict with 409. Leased
+     * messages are governed by `ifProcessing`, not by upsert.
      */
     upsert: z.boolean().optional(),
     /**
-     * What to do when the id already exists (queued or leased): `error`
-     * rejects with 409, `skip` leaves the message untouched and reports
-     * its current state with `skipped: true` instead.
+     * What to do only when the existing message is currently being
+     * processed (leased): `error` rejects with 409, `skip` leaves it
+     * untouched, `requeue` settles the lease and queues the new
+     * data/delay at a fresh delivery count, and `cancel_requeue` does
+     * the same while preserving the delivery count and asking the
+     * holder to cancel its workflow (at the delivery cap it
+     * dead-letters the new data instead). Waiting messages are governed
+     * by `upsert` alone; this field never skips or replaces them.
      */
-    onConflict: z.enum(["error", "skip"]).default("error"),
+    ifProcessing: z.enum(["error", "skip", "requeue", "cancel_requeue"]).default("error"),
+    /**
+     * Execution that must never be asked to cancel (e.g. the caller
+     * itself). Only consulted for `ifProcessing: "cancel_requeue"`.
+     */
+    exceptExecutionId: z.string().min(1).max(200).optional(),
   })
   .strict();
 
