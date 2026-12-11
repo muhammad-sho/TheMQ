@@ -166,6 +166,7 @@ describe("broker schemas", () => {
     expect(requeueBodySchema.safeParse({ ttlMs: 60000 }).success).toBe(true);
     expect(requeueBodySchema.safeParse({ data: [1], ttlMs: 0 }).success).toBe(true);
     expect(requeueBodySchema.safeParse({ ttlMs: -1 }).success).toBe(false);
-    expect(requeueBodySchema.safeParse({ consumerId: "c1" }).success).toBe(false);
+    expect(requeueBodySchema.safeParse({ consumerId: "c1", deliveryCount: 2 }).success).toBe(true);
+    expect(requeueBodySchema.safeParse({ bogus: true }).success).toBe(false);
   });
 });

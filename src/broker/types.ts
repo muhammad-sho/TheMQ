@@ -75,6 +75,8 @@ export interface QueueStats {
   /** Messages leased to consumers awaiting ack. */
   unacked: number;
   consumers: ConsumerInfo[];
+  /** True when more than 1000 consumers exist and the list is truncated. */
+  consumersTruncated?: boolean | undefined;
   published: number;
   delivered: number;
   acked: number;

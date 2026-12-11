@@ -44,9 +44,10 @@ function mockBroker(): BrokerService {
     declareQueue: vi
       .fn()
       .mockImplementation((queue: string) => Promise.resolve({ queue, created: true })),
-    listQueues: vi
-      .fn()
-      .mockResolvedValue([{ queue: "orders", ready: 2, delayed: 0, unacked: 0, consumers: 0 }]),
+    listQueues: vi.fn().mockResolvedValue({
+      queues: [{ queue: "orders", ready: 2, delayed: 0, unacked: 0, consumers: 0 }],
+      truncated: false,
+    }),
     getQueue: vi.fn().mockImplementation((queue: string) => Promise.resolve(queueStats(queue))),
     deleteQueue: vi.fn().mockResolvedValue(undefined),
     publish: vi.fn().mockImplementation((queue: string) =>

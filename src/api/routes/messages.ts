@@ -61,7 +61,10 @@ export function registerMessageRoutes(app: AppInstance, services: ApiServices): 
   app.post("/queues/:queue/messages/:id/ack", async (request) => {
     const params = parseWith(messageParamsSchema, request.params, "path parameters");
     const input = parseWith(ackBodySchema, request.body ?? {}, "request body");
-    const { deliveries, holder } = await broker.ack(params.queue, params.id);
+    const { deliveries, holder } = await broker.ack(params.queue, params.id, {
+      ...(input.consumerId !== undefined ? { consumerId: input.consumerId } : {}),
+      ...(input.deliveryCount !== undefined ? { deliveryCount: input.deliveryCount } : {}),
+    });
     const cancelSignaled =
       input.cancelHolder === true
         ? subscriptions.notifyCancel(
@@ -87,6 +90,8 @@ export function registerMessageRoutes(app: AppInstance, services: ApiServices): 
     const { holder, ...requeued } = await broker.requeue(params.queue, params.id, {
       ...(input.data !== undefined ? { data: input.data } : {}),
       ...(input.ttlMs !== undefined ? { ttlMs: input.ttlMs } : {}),
+      ...(input.consumerId !== undefined ? { consumerId: input.consumerId } : {}),
+      ...(input.deliveryCount !== undefined ? { deliveryCount: input.deliveryCount } : {}),
     });
     const cancelSignaled =
       input.cancelHolder === true

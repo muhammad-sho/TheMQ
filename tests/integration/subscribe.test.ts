@@ -193,6 +193,9 @@ describe("persistent consumers (WebSocket subscribe)", () => {
       const { ws, nextFrame, closed } = openConsumer(base, "flaky");
       await waitOpen(ws);
       ws.send(JSON.stringify({ action: "hello", prefetch: 5 }));
+      // Registration succeeds and ready goes first; the failed initial
+      // fill then surfaces as an error frame and a 1011 close.
+      await expect(nextFrame()).resolves.toMatchObject({ type: "ready", queue: "flaky" });
       await expect(nextFrame()).resolves.toMatchObject({
         type: "error",
         code: "INTERNAL_ERROR",
@@ -415,6 +418,84 @@ describe("persistent consumers (WebSocket subscribe)", () => {
     b.ws.send(JSON.stringify({ action: "ack", id }));
     await expect(b.nextFrame()).resolves.toMatchObject({ type: "acked", id });
     b.ws.close();
+  });
+
+  it("releases a gated message on timeout without further queue traffic", async () => {
+    await declareQueue("gate-primary");
+    await declareQueue("gate-blocker");
+    await publishWithId("gate-primary", "gated-1");
+    await publishWithId("gate-blocker", "gated-1");
+    const { ws, nextFrame } = openConsumer(base, "gate-primary");
+    await waitOpen(ws);
+    ws.send(
+      JSON.stringify({
+        action: "hello",
+        consumerId: "gated-timeout",
+        prefetch: 5,
+        waitForQueues: ["gate-blocker"],
+        waitForQueuesTimeoutMs: 100,
+      }),
+    );
+    await expect(nextFrame()).resolves.toMatchObject({ type: "ready" });
+    // No dependency traffic follows; the periodic gated refill must
+    // release the head message once its timeout elapses.
+    const frame = await nextFrame(8000);
+    expect(frame).toMatchObject({ type: "message", dependencyTimedOut: true });
+    ws.close();
+  });
+
+  it("resends leases inherited by a reconnected consumer id", async () => {
+    await declareQueue("reconnect-pending");
+    const { id } = await publish("reconnect-pending", { data: { v: 7 } });
+    const leased = await system.broker.consume("reconnect-pending", {
+      consumerId: "reconn-1",
+      noExpiry: true,
+    });
+    expect(leased.messages.map((m) => m.id)).toEqual([id]);
+    const { ws, nextFrame } = openConsumer(base, "reconnect-pending");
+    await waitOpen(ws);
+    ws.send(JSON.stringify({ action: "hello", consumerId: "reconn-1", prefetch: 5 }));
+    await expect(nextFrame()).resolves.toMatchObject({ type: "ready" });
+    await expect(nextFrame()).resolves.toMatchObject({
+      type: "message",
+      id,
+      consumerId: "reconn-1",
+    });
+    ws.send(JSON.stringify({ action: "ack", id, consumerId: "reconn-1", deliveryCount: 1 }));
+    await expect(nextFrame()).resolves.toMatchObject({ type: "acked", id });
+    ws.close();
+  });
+
+  it("cancels phantom leases when an established fill fails after leasing", async () => {
+    await declareQueue("phantom-fill");
+    const { ws, nextFrame, closed } = openConsumer(base, "phantom-fill");
+    await waitOpen(ws);
+    ws.send(JSON.stringify({ action: "hello", consumerId: "phantom-consumer", prefetch: 5 }));
+    await expect(nextFrame()).resolves.toMatchObject({ type: "ready" });
+    const realConsume = system.broker.consume.bind(system.broker);
+    let armed = true;
+    system.broker.consume = async (...args: Parameters<typeof realConsume>) => {
+      const result = await realConsume(...args);
+      if (armed && result.messages.length > 0) {
+        armed = false;
+        throw new Error("Command timed out");
+      }
+      return result;
+    };
+    try {
+      const { id } = await publish("phantom-fill", { data: { v: 1 } });
+      await expect(closed).resolves.toMatchObject({ code: 1011 });
+      const stats = (await (await fetch(`${base}/queues/phantom-fill`)).json()) as {
+        ready: number;
+        unacked: number;
+      };
+      expect(stats).toMatchObject({ ready: 1, unacked: 0 });
+      const again = await system.broker.consume("phantom-fill", { consumerId: "next" });
+      expect(again.messages.map((m) => m.id)).toEqual([id]);
+    } finally {
+      system.broker.consume = realConsume;
+    }
+    void ws;
   });
 
   it("answers garbage before hello with an error but still accepts the hello", async () => {

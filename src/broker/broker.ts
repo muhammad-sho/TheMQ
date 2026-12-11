@@ -5,6 +5,7 @@ import { escapeGlob, messageKey, pendingKey, queueKeys, type QueueKeys } from ".
 import {
   ACK_SCRIPT,
   CANCEL_CONSUMER_SCRIPT,
+  CLEAR_LEASE_DEADLINE_SCRIPT,
   CONSUME_SCRIPT,
   DECLARE_SCRIPT,
   DELETE_MESSAGE_SCRIPT,
@@ -20,6 +21,7 @@ import {
 import type {
   BrokerMessage,
   ConsumeResult,
+  ConsumedMessage,
   ConsumerInfo,
   Json,
   MessageState,
@@ -122,6 +124,17 @@ export interface RequeueOptions {
   data?: Json | undefined;
   /** Delay before the message becomes available again (ms from now). */
   ttlMs?: number | undefined;
+  /** Expected lease owner; mismatch rejects as a stale lease. */
+  consumerId?: string | undefined;
+  /** Expected delivery count; mismatch rejects as a stale lease. */
+  deliveryCount?: number | undefined;
+}
+
+export interface AckOptions {
+  /** Expected lease owner; mismatch rejects as a stale lease. */
+  consumerId?: string | undefined;
+  /** Expected delivery count; mismatch rejects as a stale lease. */
+  deliveryCount?: number | undefined;
 }
 
 export interface RequeuedMessage {
@@ -131,6 +144,9 @@ export interface RequeuedMessage {
   requeued: boolean;
   /** True when the message moved to the dead-letter queue. */
   deadLettered: boolean;
+  /** Dead-letter queue name and message id, present on a DLQ move. */
+  deadLetterQueue?: string | undefined;
+  deadLetteredId?: string | undefined;
   state: MessageState;
   availableAt: number;
   deliveries: number;
@@ -143,18 +159,16 @@ type ScriptCaller = (...args: Array<string | number>) => Promise<unknown>;
 /** Bounds for monitoring reads so fleet size never drives reply size. */
 const MAX_LIST_QUEUES = 1000;
 const MAX_LIST_CONSUMERS = 1000;
-/** Safety cap for sweeper/recovery queue enumeration. */
-const MAX_KNOWN_QUEUES = 10_000;
 /** SCAN batch size for queue deletion and consumer cancellation. */
 const SCAN_COUNT = 500;
 /** SCAN rounds per delete-queue attempt before returning PARTIAL. */
 const DELETE_MAX_ITERS = 200;
-/** Delete-queue retry budget while consumers drain. */
-const DELETE_MAX_ATTEMPTS = 10;
+/** Delete-queue pass budget; each pass carries SCAN cursors forward. */
+const DELETE_MAX_ATTEMPTS = 100_000;
 /** Cancel-consumer page bound so a giant consumer set cannot loop forever. */
 const CANCEL_MAX_PAGES = 100;
-/** Orphan-recovery page bound (same shape as consumer cancellation). */
-const RECOVER_MAX_PAGES = 100;
+/** Orphan-recovery page bound; effectively unbounded, cursor-driven. */
+const RECOVER_MAX_PAGES = 1_000_000;
 
 /** Fired when a queue may have messages available (drives push consumers). */
 export type BrokerChangeHandler = (queue: string) => void;
@@ -265,6 +279,15 @@ function settleReply(
   const status = asString(parts[0], script);
   if (status === "OK") return parts;
   if (status === "NOT_FOUND") throw ApiError.notFound("message", id, queue);
+  if (status === "STALE") {
+    throw new ApiError(
+      "CONFLICT",
+      `Message '${id}' lease changed; it is no longer held by the expected consumer delivery.`,
+      {
+        resource: { type: "message", id, queue },
+      },
+    );
+  }
   const state = asString(parts[1] ?? "", script);
   throw new ApiError(
     "CONFLICT",
@@ -307,6 +330,30 @@ function parseMessageHash(record: Record<string, string>, queue: string): Broker
   };
 }
 
+/** Mirror of the Lua destination-id derivation (including long-id hashing). */
+function deadLetterDestId(queue: string, id: string): string {
+  const destId = `${queue}:${id}`;
+  const bytes = Buffer.from(destId, "utf8");
+  if (bytes.length <= 500) return destId;
+  let h1 = 5381;
+  let h2 = 2166136261;
+  for (const byte of bytes) {
+    h1 = (h1 * 33 + byte) % 4294967296;
+    h2 = (h2 * 16777619 + byte) % 4294967296;
+  }
+  const hex8 = (value: number): string => Math.floor(value).toString(16).padStart(8, "0");
+  // Trim to 483 bytes on a code-point boundary, mirroring the Lua side.
+  let prefix = "";
+  let used = 0;
+  for (const ch of destId) {
+    const len = Buffer.byteLength(ch, "utf8");
+    if (used + len > 483) break;
+    prefix += ch;
+    used += len;
+  }
+  return `${prefix}:${hex8(h1)}${hex8(h2)}`;
+}
+
 /** Keys for the optional dead-letter queue (empty strings disable it). */
 function deadLetterKeys(prefix: string, queue: string | undefined): QueueKeys | undefined {
   return queue === undefined ? undefined : queueKeys(prefix, queue);
@@ -333,6 +380,7 @@ export class BrokerService {
     this.register("themqRequeue", REQUEUE_SCRIPT, 8);
     this.register("themqDeleteMessage", DELETE_MESSAGE_SCRIPT, 4);
     this.register("themqSetExecutionId", SET_EXECUTION_SCRIPT, 1);
+    this.register("themqClearLeaseDeadline", CLEAR_LEASE_DEADLINE_SCRIPT, 2);
     this.register("themqSetTtl", SET_TTL_SCRIPT, 3);
     this.register("themqCancelConsumer", CANCEL_CONSUMER_SCRIPT, 8);
     this.register("themqRecoverOrphans", RECOVER_ORPHANS_SCRIPT, 8);
@@ -422,15 +470,44 @@ export class BrokerService {
     return out;
   }
 
-  async listQueues(): Promise<QueueSummary[]> {
+  /** One SSCAN page of a set; the caller resumes with `nextCursor`. */
+  private async scanSetPage(
+    key: string,
+    cursor: string,
+    limit: number,
+  ): Promise<{ values: string[]; nextCursor: string }> {
+    const values: string[] = [];
+    let next = cursor;
+    do {
+      const [batchCursor, batch] = await this.redis.sscan(key, next, "COUNT", SCAN_COUNT);
+      next = batchCursor;
+      values.push(...batch);
+    } while (next !== "0" && values.length < limit);
+    return { values, nextCursor: next };
+  }
+
+  /** All members of a set, paged (startup/recovery use only). */
+  private async scanSetAll(key: string): Promise<string[]> {
+    const out: string[] = [];
+    let cursor = "0";
+    do {
+      const page = await this.scanSetPage(key, cursor, SCAN_COUNT);
+      out.push(...page.values);
+      cursor = page.nextCursor;
+    } while (cursor !== "0");
+    return out;
+  }
+
+  async listQueues(): Promise<{ queues: QueueSummary[]; truncated: boolean }> {
     // Bounded SCAN pipeline: monitoring must not grow with fleet size.
     try {
       const names = await this.scanSet(
         queueKeys(this.options.prefix, "").registry,
-        MAX_LIST_QUEUES,
+        MAX_LIST_QUEUES + 1,
       );
+      const truncated = names.length > MAX_LIST_QUEUES;
       const sorted = [...names].sort();
-      if (sorted.length === 0) return [];
+      if (sorted.length === 0) return { queues: [], truncated: false };
       const shown = sorted.slice(0, MAX_LIST_QUEUES);
       const pipeline = this.redis.pipeline();
       for (const name of shown) {
@@ -458,7 +535,7 @@ export class BrokerService {
           consumers: num(3),
         };
       });
-      return summaries;
+      return { queues: summaries, truncated };
     } catch (err) {
       throw classifyBackendError(err, "list queues");
     }
@@ -541,6 +618,7 @@ export class BrokerService {
       delayed,
       unacked,
       consumers,
+      consumersTruncated: consumerCount > ids.length,
       published: numberField(meta, "published", "stats"),
       delivered: numberField(meta, "delivered", "stats"),
       acked: numberField(meta, "acked", "stats"),
@@ -557,6 +635,9 @@ export class BrokerService {
     const keys = queueKeys(this.options.prefix, queue);
     const match = `${escapeGlob(keys.messagePrefix)}*`;
     const pendingMatch = `${escapeGlob(keys.pendingPrefix)}*`;
+    let msgCursor = "0";
+    let pendCursor = "0";
+    let phase = 0;
     for (let attempt = 0; attempt < DELETE_MAX_ATTEMPTS; attempt += 1) {
       let reply: unknown;
       try {
@@ -572,6 +653,9 @@ export class BrokerService {
           pendingMatch,
           SCAN_COUNT,
           DELETE_MAX_ITERS,
+          msgCursor,
+          pendCursor,
+          phase,
         ]);
       } catch (err) {
         throw classifyBackendError(err, "delete queue");
@@ -583,8 +667,11 @@ export class BrokerService {
         this.notifyDeleted(queue);
         return;
       }
-      // PARTIAL passes converge on retry; the queue entry is removed
-      // only on OK, so a retry never 404s.
+      // PARTIAL carries SCAN cursors forward so huge keyspaces advance
+      // instead of rescanning from bucket zero on every attempt.
+      msgCursor = asString(parts[1] ?? "0", "deleteQueue");
+      pendCursor = asString(parts[2] ?? "0", "deleteQueue");
+      phase = asNumber(parts[3] ?? 0, "deleteQueue");
     }
     throw ApiError.internal("Failed to delete queue: too many messages.");
   }
@@ -711,16 +798,18 @@ export class BrokerService {
         return true;
       })
       .slice(0, WAIT_FOR_QUEUES_MAX);
-    const dependencyPrefixes = dependencies.map(
-      (entry) => queueKeys(this.options.prefix, waitForQueuesEntryQueue(entry)).messagePrefix,
+    const dependencyKeysList = dependencies.map((entry) =>
+      queueKeys(this.options.prefix, waitForQueuesEntryQueue(entry)),
     );
-    // Flatten one dependency per 5 slots:
-    // prefix, hasMatch, matchKey, matchValueJson, valueFrom.
+    const dependencyPrefixes = dependencyKeysList.map((depKeys) => depKeys.messagePrefix);
+    // Flatten one dependency per 8 slots:
+    // prefix, hasMatch, matchKey, matchValueJson, valueFrom, ready, delayed, unacked.
     const depArgs: string[] = [];
     for (let i = 0; i < dependencies.length; i += 1) {
       const entry = dependencies[i] as WaitForQueuesEntry;
       const match = typeof entry === "string" ? undefined : entry.match;
       const hasMatch = match !== undefined;
+      const depKeys = dependencyKeysList[i];
       depArgs.push(dependencyPrefixes[i] ?? "");
       depArgs.push(hasMatch ? "1" : "0");
       depArgs.push(match?.key ?? "");
@@ -728,6 +817,9 @@ export class BrokerService {
       const hasValue = match !== undefined && match.value !== undefined;
       depArgs.push(hasMatch && hasValue ? JSON.stringify(match?.value ?? null) : "null");
       depArgs.push(match?.valueFrom ?? "");
+      depArgs.push(depKeys?.ready ?? "");
+      depArgs.push(depKeys?.delayed ?? "");
+      depArgs.push(depKeys?.unacked ?? "");
     }
     const waitTimeoutMs = (() => {
       const raw = opts.waitForQueuesTimeoutMs ?? this.options.defaultWaitForQueuesTimeoutMs;
@@ -807,7 +899,11 @@ export class BrokerService {
     return { consumerId, messages };
   }
 
-  async ack(queue: string, id: string): Promise<{ deliveries: number; holder: string | null }> {
+  async ack(
+    queue: string,
+    id: string,
+    opts: AckOptions = {},
+  ): Promise<{ deliveries: number; holder: string | null }> {
     const keys = queueKeys(this.options.prefix, queue);
     let reply: unknown;
     try {
@@ -817,6 +913,8 @@ export class BrokerService {
         messageKey(keys, id),
         id,
         keys.pendingPrefix,
+        opts.consumerId ?? "",
+        opts.deliveryCount ?? 0,
       ]);
     } catch (err) {
       throw classifyBackendError(err, "acknowledge message");
@@ -857,6 +955,9 @@ export class BrokerService {
         this.options.maxDeliveryAttempts,
         this.options.deadLetterQueue ?? "",
         dlq?.messagePrefix ?? "",
+        opts.consumerId ?? "",
+        opts.deliveryCount ?? 0,
+        opts.ttlMs !== undefined ? 1 : 0,
       ]);
     } catch (err) {
       throw classifyBackendError(err, "requeue message");
@@ -882,6 +983,12 @@ export class BrokerService {
         availableAt: Date.now(),
         deliveries: asNumber(parts[1], "requeue"),
         holder: asString(parts[2] ?? "", "requeue") || null,
+        ...(this.options.deadLetterQueue !== undefined
+          ? {
+              deadLetterQueue: this.options.deadLetterQueue,
+              deadLetteredId: deadLetterDestId(queue, id),
+            }
+          : {}),
       };
     }
     const settled = settleReply(reply, "requeue", queue, id, "requeue");
@@ -1123,9 +1230,102 @@ export class BrokerService {
 
   async knownQueues(): Promise<string[]> {
     try {
-      return await this.scanSet(queueKeys(this.options.prefix, "").registry, MAX_KNOWN_QUEUES);
+      return await this.scanSetAll(queueKeys(this.options.prefix, "").registry);
     } catch (err) {
       throw classifyBackendError(err, "list queues");
+    }
+  }
+
+  /** One page of declared queues for rotating background sweeps. */
+  async knownQueuesPage(
+    cursor: string,
+    limit = SCAN_COUNT,
+  ): Promise<{ queues: string[]; nextCursor: string }> {
+    try {
+      const page = await this.scanSetPage(
+        queueKeys(this.options.prefix, "").registry,
+        cursor,
+        limit,
+      );
+      return { queues: page.values, nextCursor: page.nextCursor };
+    } catch (err) {
+      throw classifyBackendError(err, "list queues");
+    }
+  }
+
+  /** Convert a finite lease to a deadline-free hold for its incarnation. */
+  async clearLeaseDeadline(
+    queue: string,
+    id: string,
+    consumerId: string,
+    deliveryCount: number,
+  ): Promise<boolean> {
+    const keys = queueKeys(this.options.prefix, queue);
+    let reply: unknown;
+    try {
+      reply = await this.call("themqClearLeaseDeadline", [
+        keys.unacked,
+        messageKey(keys, id),
+        id,
+        consumerId,
+        deliveryCount,
+      ]);
+    } catch (err) {
+      throw classifyBackendError(err, "clear lease deadline");
+    }
+    const parts = asArray(reply, "clearLeaseDeadline");
+    return asString(parts[0], "clearLeaseDeadline") === "OK";
+  }
+
+  /**
+   * Messages already leased to a consumer (reconnect resend), bounded by
+   * `limit` hash reads. Expired finite leases are excluded: the consume
+   * path reclaims and redelivers them once instead of duplicating here.
+   * Individually corrupt records are skipped, not fatal to the batch.
+   */
+  async listPendingMessages(
+    queue: string,
+    consumerId: string,
+    limit = 1000,
+  ): Promise<{ messages: ConsumedMessage[]; totalPending: number }> {
+    const keys = queueKeys(this.options.prefix, queue);
+    try {
+      const ids = await this.scanSetAll(pendingKey(keys, consumerId));
+      const uniqueIds = [...new Set(ids)].sort();
+      if (uniqueIds.length === 0) return { messages: [], totalPending: 0 };
+      const now = Date.now();
+      const pipeline = this.redis.pipeline();
+      for (const id of uniqueIds) pipeline.hgetall(messageKey(keys, id));
+      const records = pipelineValues(await pipeline.exec(), "list pending messages");
+      const all: ConsumedMessage[] = [];
+      for (const value of records) {
+        const record = value as Record<string, string>;
+        if (Object.keys(record).length === 0) continue;
+        let parsed: BrokerMessage;
+        try {
+          parsed = parseMessageHash(record, queue);
+        } catch {
+          continue;
+        }
+        if (parsed.state !== "unacked" || parsed.consumerId !== consumerId) continue;
+        if (parsed.visibleAt > 0 && parsed.visibleAt <= now) continue;
+        all.push({
+          id: parsed.id,
+          queue,
+          data: parsed.data,
+          deliveryCount: parsed.deliveryCount,
+          redelivered: parsed.deliveryCount > 1,
+          dependencyTimedOut: false,
+          visibleAt: parsed.visibleAt,
+        });
+      }
+      all.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+      return {
+        messages: all.slice(0, Math.max(0, limit)),
+        totalPending: all.length,
+      };
+    } catch (err) {
+      throw classifyBackendError(err, "list pending messages");
     }
   }
 }

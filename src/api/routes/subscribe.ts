@@ -43,27 +43,34 @@ function createFrameSender(
   let chain: Promise<void> = Promise.resolve();
   return (frame: ServerFrame): Promise<void> => {
     const payload = JSON.stringify(frame);
-    chain = chain
-      .then(async () => {
-        if (socket.readyState !== WebSocket.OPEN) return;
-        await new Promise<void>((resolve) => {
-          try {
-            socket.send(payload, (err?: Error) => {
-              if (err) {
-                logger.debug({ err, event: "ws-send-failed" }, "WebSocket send failed");
-              }
-              resolve();
-            });
-          } catch (err) {
-            logger.debug({ err, event: "ws-send-failed" }, "WebSocket send failed");
+    const task = chain.then(async () => {
+      if (socket.readyState !== WebSocket.OPEN) {
+        throw new Error("subscriber socket is not open");
+      }
+      if (socket.bufferedAmount > 32 * 1024 * 1024) {
+        throw new Error("subscriber socket send buffer is full");
+      }
+      await new Promise<void>((resolve, reject) => {
+        try {
+          socket.send(payload, (err?: Error) => {
+            if (err) {
+              logger.debug({ err, event: "ws-send-failed" }, "WebSocket send failed");
+              reject(err);
+              return;
+            }
             resolve();
-          }
-        });
-      })
-      .catch(() => {
-        // Chain must survive a single bad frame.
+          });
+        } catch (err) {
+          logger.debug({ err, event: "ws-send-failed" }, "WebSocket send failed");
+          reject(err instanceof Error ? err : new Error(String(err)));
+        }
       });
-    return chain;
+    });
+    // Keep the chain alive after a bad frame; awaiting callers still see
+    // this frame's rejection, fire-and-forget callers attach a handler here.
+    chain = task.catch(() => undefined);
+    task.catch(() => undefined);
+    return task;
   };
 }
 
@@ -289,6 +296,28 @@ export function registerSubscribeRoutes(app: AppInstance, services: ApiServices)
         socket.on("pong", () => {
           awaitingPong = false;
         });
+        // Ready is enqueued first; the ordered sender keeps it ahead of
+        // any message frames from the initial fill.
+        const handleToken = handle.token;
+        void subscriptions.fillConsumer(handle, false).catch(async (err: unknown) => {
+          logger.warn(
+            { err, queue, consumer: consumerId, event: "subscribe-failed" },
+            "Subscription setup failed",
+          );
+          const frame =
+            err instanceof ApiError
+              ? errorFrame(err.code, err.message)
+              : errorFrame("INTERNAL_ERROR", "Failed to subscribe.");
+          await sendFrame(frame).catch(() => undefined);
+          await subscriptions
+            .cancelConsumer(queue, consumerId, true, handleToken)
+            .catch(() => undefined);
+          try {
+            socket.close(1011, "Subscribe failed");
+          } catch {
+            // ignore — socket is already gone
+          }
+        });
         return;
       }
       await onActionFrame(record, handle);
@@ -320,6 +349,9 @@ export function registerSubscribeRoutes(app: AppInstance, services: ApiServices)
           socket.close(SUBSCRIBE_CLOSE_PROTOCOL_ERROR, "Invalid hello");
           return undefined;
         }
+        // Registration defers its first fill (ready goes first), so the
+        // queue-existence check must happen here, before registering.
+        await broker.getQueue(queue);
         return await subscriptions.add({
           queue,
           ...(input.consumerId !== undefined ? { consumerId: input.consumerId } : {}),
@@ -329,18 +361,19 @@ export function registerSubscribeRoutes(app: AppInstance, services: ApiServices)
             : {}),
           waitForQueuesTimeoutMs:
             input.waitForQueuesTimeoutMs ?? config.defaultWaitForQueuesTimeoutMs,
+          deferInitialFill: true,
           send: (message: OutgoingMessage) => {
-            // Fail synchronously if the socket is gone so fillSubscriber
-            // removes the dead subscription instead of leaking leases.
+            // Awaited by the filler so send failures surface instead of
+            // leasing messages into a dead socket.
             if (socket.readyState !== WebSocket.OPEN) {
               throw new Error("subscriber socket is not open");
             }
-            void sendFrame({ type: "message", ...message });
+            return sendFrame({ type: "message", ...message });
           },
           cancelExecution: input.cancelExecution === true,
           close: () => {
             try {
-              socket.close(1000, "Cancelled");
+              socket.close(1011, "Subscription closed");
             } catch {
               // ignore — socket is already gone
             }
@@ -365,7 +398,12 @@ export function registerSubscribeRoutes(app: AppInstance, services: ApiServices)
           await sendFrame(errorFrame("INTERNAL_ERROR", "Failed to subscribe."));
         }
         try {
-          socket.close(1011, "Subscribe failed");
+          socket.close(
+            err instanceof ApiError && err.code === "NOT_FOUND"
+              ? SUBSCRIBE_CLOSE_UNKNOWN_QUEUE
+              : 1011,
+            "Subscribe failed",
+          );
         } catch {
           // ignore — socket is already gone
         }
@@ -428,7 +466,12 @@ export function registerSubscribeRoutes(app: AppInstance, services: ApiServices)
         }
         const id = parsed.data.id;
         try {
-          const { deliveries, holder } = await broker.ack(queue, id);
+          const { deliveries, holder } = await broker.ack(queue, id, {
+            ...(parsed.data.consumerId !== undefined ? { consumerId: parsed.data.consumerId } : {}),
+            ...(parsed.data.deliveryCount !== undefined
+              ? { deliveryCount: parsed.data.deliveryCount }
+              : {}),
+          });
           const cancelSignaled =
             parsed.data.cancelHolder === true
               ? subscriptions.notifyCancel(
@@ -452,10 +495,7 @@ export function registerSubscribeRoutes(app: AppInstance, services: ApiServices)
           }
           throw err;
         }
-        // Capacity freed — top this consumer up immediately.
-        await subscriptions.fillConsumer(sub).catch((err: unknown) => {
-          logger.warn({ err, queue, event: "fill-failed" }, "Subscription top-up failed");
-        });
+        // broker.ack already notified a top-up fill; no second fill here.
         return;
       }
       if (action === "requeue") {
@@ -472,10 +512,15 @@ export function registerSubscribeRoutes(app: AppInstance, services: ApiServices)
           return;
         }
         const id = parsed.data.id;
-        const extras: { data?: Json; ttlMs?: number } = {
-          ...(parsed.data.data !== undefined ? { data: parsed.data.data } : {}),
-          ...(parsed.data.ttlMs !== undefined ? { ttlMs: parsed.data.ttlMs } : {}),
-        };
+        const extras: { data?: Json; ttlMs?: number; consumerId?: string; deliveryCount?: number } =
+          {
+            ...(parsed.data.data !== undefined ? { data: parsed.data.data } : {}),
+            ...(parsed.data.ttlMs !== undefined ? { ttlMs: parsed.data.ttlMs } : {}),
+            ...(parsed.data.consumerId !== undefined ? { consumerId: parsed.data.consumerId } : {}),
+            ...(parsed.data.deliveryCount !== undefined
+              ? { deliveryCount: parsed.data.deliveryCount }
+              : {}),
+          };
         try {
           // `holder` is internal settlement detail, not protocol data.
           const { holder, ...requeued } = await broker.requeue(queue, id, extras);
@@ -501,10 +546,7 @@ export function registerSubscribeRoutes(app: AppInstance, services: ApiServices)
           }
           throw err;
         }
-        // Capacity freed — top this consumer up immediately.
-        await subscriptions.fillConsumer(sub).catch((err: unknown) => {
-          logger.warn({ err, queue, event: "fill-failed" }, "Subscription top-up failed");
-        });
+        // broker.requeue already notified a top-up fill; no second fill here.
         return;
       }
       if (action === "cancel") {

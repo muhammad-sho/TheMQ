@@ -7,7 +7,7 @@ import type {
   INodeTypeDescription,
 } from "n8n-workflow";
 import { NodeConnectionTypes, NodeOperationError } from "n8n-workflow";
-import { apiCodeOf, describeApiError, errorMessage } from "../shared/errors.js";
+import { apiCodeOf, describeApiError, errorMessage, isRateLimited } from "../shared/errors.js";
 import {
   messageActionPath,
   messagePath,
@@ -15,8 +15,13 @@ import {
   normalizeBaseUrl,
   type RequestContext,
 } from "../shared/http.js";
-import { buildPublishBody, buildRequeueBody, type PublishOptions } from "../shared/messages.js";
-import { boolParam, numParam, strParam, toDataObject } from "../shared/params.js";
+import {
+  buildPublishBody,
+  buildRequeueBody,
+  leaseFenceFromItem,
+  type PublishOptions,
+} from "../shared/messages.js";
+import { boolParam, strParam, toDataObject } from "../shared/params.js";
 
 interface N8nApiCredentials {
   baseUrl?: string;
@@ -388,10 +393,20 @@ export class TheMq implements INodeType {
         }
         if (operation === "publish") {
           const data = parseMessageData(this, this.getNodeParameter("messageData", i), i);
-          const ttlMs = Math.min(
-            Math.max(Math.floor(numParam(this.getNodeParameter("ttlMs", i, 0), 0)), 0),
-            2_592_000_000,
-          );
+          const rawTtl = this.getNodeParameter("ttlMs", i, 0);
+          if (
+            typeof rawTtl !== "number" ||
+            !Number.isFinite(rawTtl) ||
+            rawTtl < 0 ||
+            rawTtl > 2_592_000_000
+          ) {
+            throw new NodeOperationError(
+              this.getNode(),
+              "Delay (Ms) must be a number between 0 and 2592000000.",
+              { itemIndex: i },
+            );
+          }
+          const ttlMs = Math.floor(rawTtl);
           const upsert = boolParam(this.getNodeParameter("upsert", i, false));
           const onConflict = strParam(this.getNodeParameter("onConflict", i, "error"), "error");
           const response = await publishMessage(
@@ -410,19 +425,38 @@ export class TheMq implements INodeType {
         } else if (operation === "ack") {
           let response: IDataObject = {};
           let alreadySettled = false;
+          const fence = leaseFenceFromItem(toDataObject(items[i]?.json ?? {}), queue, messageId);
+          const fenceBody =
+            fence.consumerId !== undefined || fence.deliveryCount !== undefined
+              ? { ...fence }
+              : undefined;
           try {
             response = toDataObject(
               await request.call(
                 this,
                 "POST",
                 messageActionPath(queue, messageId, "ack"),
-                undefined,
+                fenceBody,
                 { itemIndex: i, operation, queue, messageId },
               ),
             );
           } catch (ackError) {
-            if (apiCodeOf(ackError) !== "NOT_FOUND") throw ackError;
-            alreadySettled = true;
+            if (apiCodeOf(ackError) === "VALIDATION_ERROR" && fenceBody !== undefined) {
+              // Older server without fencing fields: retry unfenced.
+              response = toDataObject(
+                await request.call(
+                  this,
+                  "POST",
+                  messageActionPath(queue, messageId, "ack"),
+                  undefined,
+                  { itemIndex: i, operation, queue, messageId },
+                ),
+              );
+            } else if (apiCodeOf(ackError) === "NOT_FOUND") {
+              alreadySettled = true;
+            } else {
+              throw ackError;
+            }
           }
           // Resolve a waiting trigger fast (best-effort: the HTTP
           // acknowledgement above already settled).
@@ -453,15 +487,41 @@ export class TheMq implements INodeType {
             : undefined;
           // Zero is an explicit "available now" release, not "no delay
           // given": the requeue fallback uses this to promote a delayed
-          // message via the TTL endpoint.
-          const delayMs =
-            typeof options.ttlMs === "number" &&
-            Number.isFinite(options.ttlMs) &&
-            options.ttlMs >= 0
-              ? Math.floor(options.ttlMs)
-              : undefined;
-          const requeueBody = buildRequeueBody(replacement, hasReplacement, delayMs);
+          // message via the TTL endpoint. Invalid delays fail loudly
+          // instead of silently becoming an immediate requeue.
+          if (
+            options.ttlMs !== undefined &&
+            (typeof options.ttlMs !== "number" ||
+              !Number.isFinite(options.ttlMs) ||
+              options.ttlMs < 0 ||
+              options.ttlMs > 2_592_000_000)
+          ) {
+            throw new NodeOperationError(
+              this.getNode(),
+              "Delay (Ms) must be a number between 0 and 2592000000.",
+              { itemIndex: i },
+            );
+          }
+          const delayMs = options.ttlMs !== undefined ? Math.floor(options.ttlMs) : undefined;
+          const itemJson = toDataObject(items[i]?.json ?? {});
+          const fence = leaseFenceFromItem(itemJson, queue, messageId);
+          const requeueBody = buildRequeueBody(replacement, hasReplacement, delayMs, fence);
           const requestContext = { itemIndex: i, operation, queue, messageId };
+          const notifyRequeued = async (): Promise<void> => {
+            try {
+              await Promise.resolve(
+                this.sendResponse({
+                  ...itemJson,
+                  queue,
+                  messageId,
+                  requeued: true,
+                  acked: false,
+                }),
+              ).catch(() => undefined);
+            } catch {
+              // ignore — standalone requeue already succeeded
+            }
+          };
           try {
             const response = await requeueMessage(
               this,
@@ -470,8 +530,30 @@ export class TheMq implements INodeType {
               requeueBody,
               requestContext,
             );
+            await notifyRequeued();
             returnData.push({ json: toDataObject(response) });
           } catch (requeueError) {
+            if (
+              apiCodeOf(requeueError) === "VALIDATION_ERROR" &&
+              (fence.consumerId !== undefined || fence.deliveryCount !== undefined)
+            ) {
+              // Older server without fencing fields: retry unfenced before
+              // falling back to the forgiving path.
+              try {
+                const retried = await requeueMessage(
+                  this,
+                  queue,
+                  messageId,
+                  buildRequeueBody(replacement, hasReplacement, delayMs),
+                  requestContext,
+                );
+                await notifyRequeued();
+                returnData.push({ json: toDataObject(retried) });
+                continue;
+              } catch {
+                // Fall through to the forgiving path with the original error.
+              }
+            }
             // Forgiving requeue: the fast path above covers the normal
             // leased case in one call. Anything else (already waiting,
             // never published) is resolved into "queued" instead of
@@ -483,9 +565,11 @@ export class TheMq implements INodeType {
               replacement,
               hasReplacement,
               delayMs,
-              itemJson: toDataObject(items[i]?.json ?? {}),
+              itemJson,
+              fence,
               requeueError,
             });
+            await notifyRequeued();
             returnData.push({ json: ensured });
           }
         } else if (operation === "delete") {
@@ -570,6 +654,7 @@ export class TheMq implements INodeType {
               // `execute`), then fall back to scanning n8n.
               let savedExecutionId = "";
               let holderConsumerId = "";
+              let currentState = "";
               try {
                 const current = await request.call(
                   this,
@@ -581,6 +666,7 @@ export class TheMq implements INodeType {
                 const holder = asRecord(current["holder"]);
                 holderConsumerId =
                   typeof current["consumerId"] === "string" ? current["consumerId"] : "";
+                currentState = typeof current["state"] === "string" ? current["state"] : "";
                 savedExecutionId =
                   holder["connected"] === true && typeof holder["executionId"] === "string"
                     ? holder["executionId"]
@@ -591,6 +677,84 @@ export class TheMq implements INodeType {
 
               if (savedExecutionId !== "" && savedExecutionId !== selfExecutionId) {
                 holderExecutionId = savedExecutionId;
+              } else if (
+                holderConsumerId === "" &&
+                (currentState === "ready" || currentState === "delayed")
+              ) {
+                if (processingAction === "cancel_requeue") {
+                  // Already waiting again: that is the requested outcome.
+                  returnData.push({
+                    json: {
+                      queue,
+                      messageId,
+                      deleted: false,
+                      settled: "requeued",
+                      currentWorkflowCancelled: false,
+                      holderExecutionId: null,
+                      executionCancelled: false,
+                      alreadyQueued: true,
+                    },
+                    pairedItem: { item: i },
+                  });
+                  continue;
+                }
+                // cancel_ack: the lease vanished before the lookup and the
+                // message is waiting again: a plain delete settles it.
+                let removed = false;
+                let deleteConflict = false;
+                try {
+                  await request.call(this, "DELETE", messagePath(queue, messageId), undefined, {
+                    ...requestContext,
+                    operation: "delete",
+                  });
+                  removed = true;
+                } catch (deleteError) {
+                  const code = apiCodeOf(deleteError);
+                  if (code === "CONFLICT") {
+                    deleteConflict = true;
+                  } else if (code !== "NOT_FOUND") {
+                    throw deleteError;
+                  }
+                }
+                if (removed) {
+                  returnData.push({
+                    json: {
+                      queue,
+                      messageId,
+                      deleted: true,
+                      settled: "deleted",
+                      currentWorkflowCancelled: false,
+                      holderExecutionId: null,
+                      executionCancelled: false,
+                    },
+                    pairedItem: { item: i },
+                  });
+                  continue;
+                }
+                if (deleteConflict) {
+                  // Leased again between lookup and delete: refresh the
+                  // holder before scanning instead of searching stale.
+                  const refreshed = await fetchMessage(this, queue, messageId, {
+                    ...requestContext,
+                    operation: "get",
+                  });
+                  holderConsumerId =
+                    refreshed !== undefined && typeof refreshed["consumerId"] === "string"
+                      ? refreshed["consumerId"]
+                      : "";
+                  currentState =
+                    refreshed !== undefined && typeof refreshed["state"] === "string"
+                      ? refreshed["state"]
+                      : "";
+                }
+                holderExecutionId = await findExecutionForMessage(
+                  this,
+                  n8nApiBase,
+                  messageId,
+                  selfExecutionId,
+                  queue,
+                  holderConsumerId,
+                );
               } else {
                 holderExecutionId = await findExecutionForMessage(
                   this,
@@ -770,6 +934,7 @@ interface EnsureQueuedInput {
   hasReplacement: boolean;
   delayMs: number | undefined;
   itemJson: IDataObject;
+  fence?: { consumerId?: string | undefined; deliveryCount?: number | undefined } | undefined;
   requeueError: unknown;
 }
 
@@ -783,11 +948,12 @@ async function ensureQueued(
   context: IExecuteFunctions,
   input: EnsureQueuedInput,
 ): Promise<IDataObject> {
-  const { itemIndex, queue, messageId, replacement, hasReplacement, delayMs, itemJson } = input;
+  const { itemIndex, queue, messageId, replacement, hasReplacement, delayMs, itemJson, fence } =
+    input;
   const code = apiCodeOf(input.requeueError);
   if (code !== "NOT_FOUND" && code !== "CONFLICT") throw input.requeueError;
   const requestContext: RequestContext = { itemIndex, operation: "requeue", queue, messageId };
-  const requeueBody = buildRequeueBody(replacement, hasReplacement, delayMs);
+  const requeueBody = buildRequeueBody(replacement, hasReplacement, delayMs, fence);
   const current = await fetchMessage(context, queue, messageId, requestContext);
   if (current === undefined) {
     // Never published (or already gone): publish it. The trigger item
@@ -852,14 +1018,20 @@ async function ensureQueued(
   }
   if (hasReplacement) {
     // Waiting messages hold no lease, so upsert is the data path; it
-    // resets the delivery count, which is 0 for never-delivered work.
+    // resets the delivery count. Without an explicit delay, preserve
+    // the waiting message's remaining schedule instead of promoting it.
+    const remainingTtl =
+      delayMs ??
+      (typeof current["availableAt"] === "number"
+        ? Math.max(0, Math.floor(current["availableAt"] - Date.now()))
+        : undefined);
     try {
       const published = await publishMessage(
         context,
         queue,
         messageId,
         replacement,
-        { ttlMs: delayMs, upsert: true },
+        { ttlMs: remainingTtl, upsert: true },
         requestContext,
       );
       return { ...toDataObject(published), alreadyQueued: true };
@@ -906,6 +1078,8 @@ async function ensureQueued(
   }
 }
 
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
 async function request(
   this: IExecuteFunctions,
   method: IHttpRequestMethods,
@@ -914,27 +1088,39 @@ async function request(
   context: RequestContext,
 ): Promise<IDataObject> {
   let baseUrl = "";
-  try {
-    const credentials = (await this.getCredentials("theMqApi")) as unknown as {
-      baseUrl?: string;
-    };
-    baseUrl = normalizeBaseUrl((credentials.baseUrl ?? "").trim());
-    return toDataObject(
-      await this.helpers.requestWithAuthentication.call(this, "theMqApi", {
-        method,
-        baseURL: baseUrl,
-        url: path,
-        ...(body !== undefined ? { body } : {}),
-        json: true,
-      }),
-    );
-  } catch (error) {
-    const wrapped = new NodeOperationError(
-      this.getNode(),
-      describeApiError(error, { ...context, baseUrl }),
-      { itemIndex: context.itemIndex },
-    );
-    Object.assign(wrapped, { cause: error });
-    throw wrapped;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      const credentials = (await this.getCredentials("theMqApi")) as unknown as {
+        baseUrl?: string;
+      };
+      baseUrl = normalizeBaseUrl((credentials.baseUrl ?? "").trim());
+      return toDataObject(
+        await this.helpers.requestWithAuthentication.call(this, "theMqApi", {
+          method,
+          baseURL: baseUrl,
+          url: path,
+          ...(body !== undefined ? { body } : {}),
+          json: true,
+        }),
+      );
+    } catch (error) {
+      // Retry only idempotent-ish requests on 429; a blind publish retry
+      // can duplicate or conflict if the first attempt actually landed.
+      const retryable = method !== "POST" || /ack|requeue|execution/.test(path);
+      if (retryable && isRateLimited(error) && attempt < 2) {
+        await sleep(500 * 2 ** attempt);
+        continue;
+      }
+      const wrapped = new NodeOperationError(
+        this.getNode(),
+        describeApiError(error, { ...context, baseUrl }),
+        { itemIndex: context.itemIndex },
+      );
+      Object.assign(wrapped, { cause: error });
+      throw wrapped;
+    }
   }
+  throw new NodeOperationError(this.getNode(), "TheMQ request failed.", {
+    itemIndex: context.itemIndex,
+  });
 }

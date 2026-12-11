@@ -109,6 +109,10 @@ export const requeueBodySchema = z
     cancelHolder: z.boolean().optional(),
     /** Execution that must never be cancelled (e.g. the settling caller). */
     exceptExecutionId: z.string().min(1).max(200).optional(),
+    /** Expected lease owner for fencing; mismatch is a stale-lease conflict. */
+    consumerId: consumerIdSchema.optional(),
+    /** Expected delivery count for fencing. */
+    deliveryCount: z.number().int().min(1).optional(),
   })
   .strict();
 
@@ -118,6 +122,10 @@ export const ackBodySchema = z
     cancelHolder: z.boolean().optional(),
     /** Execution that must never be cancelled (e.g. the settling caller). */
     exceptExecutionId: z.string().min(1).max(200).optional(),
+    /** Expected lease owner for fencing; mismatch is a stale-lease conflict. */
+    consumerId: consumerIdSchema.optional(),
+    /** Expected delivery count for fencing. */
+    deliveryCount: z.number().int().min(1).optional(),
   })
   .strict();
 

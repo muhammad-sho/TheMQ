@@ -18,6 +18,7 @@ import {
   errorMessage,
   isAlreadySettled,
   isFatalConnectionError,
+  isRateLimited,
 } from "../shared/errors.js";
 import {
   frameString,
@@ -56,7 +57,14 @@ interface ReadyInfo {
   early: DeliveredMessage[];
 }
 
-type RaceResult = { kind: "hook"; real: boolean } | { kind: "run"; data: IRun };
+type RaceResult =
+  { kind: "hook"; action: "ack" | "requeue" | "other" } | { kind: "run"; data: IRun };
+
+interface SettleIncarnation {
+  socket: WebSocket | undefined;
+  consumerId: string;
+  deliveryCount: number;
+}
 
 interface PendingSettle {
   action: "ack" | "requeue";
@@ -112,6 +120,19 @@ function isAckResponse(data: unknown, message: DeliveredMessage, queue: string):
   if (json["acked"] !== true) return false;
   if ((json["messageId"] ?? json["id"]) !== message.id) return false;
   return json["queue"] === undefined || json["queue"] === queue;
+}
+
+function isRequeueResponse(data: unknown, message: DeliveredMessage, queue: string): boolean {
+  const json = asJson(data);
+  if (json["requeued"] !== true) return false;
+  if ((json["messageId"] ?? json["id"]) !== message.id) return false;
+  return json["queue"] === undefined || json["queue"] === queue;
+}
+
+function runFailed(run: IRun | undefined): boolean {
+  if (run === undefined) return false;
+  if (run.data?.resultData?.error) return true;
+  return run.status === "error" || run.status === "crashed" || run.status === "canceled";
 }
 
 export class TheMqTrigger implements INodeType {
@@ -188,7 +209,7 @@ export class TheMqTrigger implements INodeType {
                 name: "Specified Later in Workflow",
                 value: "laterMessageNode",
                 description:
-                  "Using a TheMQ node to acknowledge the message. The message is held without a deadline until then. If the run ends without one, success acknowledges and failure returns the message.",
+                  "Using a TheMQ node to acknowledge or requeue the message. The message is held without a deadline until then. An Acknowledge/Requeue node settles immediately when it runs — failures after it cannot undo that. If the run ends without one, success acknowledges and failure returns the message.",
               },
             ],
             default: "immediately",
@@ -246,7 +267,7 @@ export class TheMqTrigger implements INodeType {
             type: "number",
             default: 0,
             description:
-              "Release a dependency-gated message after this many milliseconds; 0 waits forever. Minimum 100 when set.",
+              "Release a dependency-gated message after this many milliseconds; leave unset to use the server default, 0 waits forever. Minimum 100 when set.",
           },
         ],
       },
@@ -333,12 +354,13 @@ export class TheMqTrigger implements INodeType {
       }
       waitForQueues = waitForQueueNames.map((q) => ({ queue: q, match }));
     }
-    const waitForQueuesTimeoutMs = options.waitForQueuesTimeoutMs ?? 0;
+    const waitForQueuesTimeoutMs = options.waitForQueuesTimeoutMs;
     if (
-      !Number.isInteger(waitForQueuesTimeoutMs) ||
-      waitForQueuesTimeoutMs < 0 ||
-      waitForQueuesTimeoutMs > WAIT_FOR_QUEUES_TIMEOUT_MAX_MS ||
-      (waitForQueuesTimeoutMs > 0 && waitForQueuesTimeoutMs < WAIT_FOR_QUEUES_TIMEOUT_MIN_MS)
+      waitForQueuesTimeoutMs !== undefined &&
+      (!Number.isInteger(waitForQueuesTimeoutMs) ||
+        waitForQueuesTimeoutMs < 0 ||
+        waitForQueuesTimeoutMs > WAIT_FOR_QUEUES_TIMEOUT_MAX_MS ||
+        (waitForQueuesTimeoutMs > 0 && waitForQueuesTimeoutMs < WAIT_FOR_QUEUES_TIMEOUT_MIN_MS))
     ) {
       throw new NodeOperationError(
         this.getNode(),
@@ -354,12 +376,14 @@ export class TheMqTrigger implements INodeType {
     // Feature detection: don't rely on a PROTOCOL_ERROR to discover an
     // old server. If /capabilities exists and says no, fail clearly; a
     // 404 (pre-3.5.0 server) falls back to protocol-error handling.
+    let timeoutFieldSupported = false;
     if (waitForQueueNames.length > 0) {
       try {
         const caps = (await this.helpers.requestWithAuthentication.call(this, "theMqApi", {
           method: "GET",
           baseURL: baseUrl,
           url: "/capabilities",
+          timeout: 10_000,
           json: true,
         })) as {
           capabilities?: {
@@ -391,7 +415,12 @@ export class TheMqTrigger implements INodeType {
             "Wait for Queues Match Value From requires a TheMQ server with `waitForQueuesMatchValueFrom` support.",
           );
         }
-        if (waitForQueuesTimeoutMs > 0 && caps?.capabilities?.waitForQueuesTimeout !== true) {
+        timeoutFieldSupported = caps?.capabilities?.waitForQueuesTimeout === true;
+        if (
+          waitForQueuesTimeoutMs !== undefined &&
+          waitForQueuesTimeoutMs > 0 &&
+          caps?.capabilities?.waitForQueuesTimeout !== true
+        ) {
           throw new NodeOperationError(
             this.getNode(),
             "Wait for Queues Timeout requires a TheMQ server with `waitForQueuesTimeout` support.",
@@ -417,20 +446,25 @@ export class TheMqTrigger implements INodeType {
     }
 
     // Idempotent declare so listening on a fresh queue does not fail.
-    try {
-      await this.helpers.requestWithAuthentication.call(this, "theMqApi", {
-        method: "PUT",
-        baseURL: baseUrl,
-        url: `/queues/${encodeURIComponent(queue)}`,
-        body: {},
-        json: true,
-      });
-    } catch (error) {
-      throw new NodeOperationError(
-        this.getNode(),
-        describeApiError(error, { operation: "declare queue", queue, baseUrl }),
-      );
-    }
+    // Reused on reconnects so a deleted-and-recreated queue is picked up.
+    const declareOwnQueue = async (): Promise<void> => {
+      try {
+        await this.helpers.requestWithAuthentication.call(this, "theMqApi", {
+          method: "PUT",
+          baseURL: baseUrl,
+          url: `/queues/${encodeURIComponent(queue)}`,
+          body: {},
+          timeout: 10_000,
+          json: true,
+        });
+      } catch (error) {
+        throw new NodeOperationError(
+          this.getNode(),
+          describeApiError(error, { operation: "declare queue", queue, baseUrl }),
+        );
+      }
+    };
+    await declareOwnQueue();
 
     const inflight = new Set<symbol>();
     const pendingSettles = new Map<string, PendingSettle[]>();
@@ -458,6 +492,28 @@ export class TheMqTrigger implements INodeType {
         );
       }
     };
+
+    // A missing dependency queue matches nothing and silently disables
+    // the gate; warn once at activation instead of failing open quietly.
+    for (const depQueue of waitForQueueNames) {
+      try {
+        await this.helpers.requestWithAuthentication.call(this, "theMqApi", {
+          method: "GET",
+          baseURL: baseUrl,
+          url: `/queues/${encodeURIComponent(depQueue)}`,
+          timeout: 10_000,
+          json: true,
+        });
+      } catch (error) {
+        const httpCode = (error as { httpCode?: unknown }).httpCode;
+        if (apiCodeOf(error) === "NOT_FOUND" || httpCode === "404" || httpCode === 404) {
+          log(
+            "warn",
+            `Wait for Queues dependency queue "${depQueue}" does not exist; the gate will not block until it does.`,
+          );
+        }
+      }
+    }
 
     const openSocket = async (): Promise<WebSocket> => {
       const candidate = new WebSocket(wsUrl, {
@@ -557,9 +613,17 @@ export class TheMqTrigger implements INodeType {
     };
 
     /** Acknowledge/requeue over the persistent connection. */
-    const sendSettle = (action: "ack" | "requeue", id: string): Promise<void> => {
+    const sendSettle = (
+      action: "ack" | "requeue",
+      id: string,
+      incarnation?: SettleIncarnation,
+    ): Promise<void> => {
       return new Promise<void>((resolve, reject) => {
         const current = socket;
+        if (incarnation !== undefined && current !== incarnation.socket) {
+          reject(new Error("TheMQ connection changed; settlement superseded"));
+          return;
+        }
         if (!current || current.readyState !== WebSocket.OPEN) {
           reject(new Error("TheMQ connection is not open"));
           return;
@@ -583,7 +647,18 @@ export class TheMqTrigger implements INodeType {
         list.push(pending);
         pendingSettles.set(id, list);
         try {
-          current.send(JSON.stringify({ action, id }));
+          current.send(
+            JSON.stringify({
+              action,
+              id,
+              ...(incarnation !== undefined && incarnation.consumerId !== ""
+                ? { consumerId: incarnation.consumerId }
+                : {}),
+              ...(incarnation !== undefined && incarnation.deliveryCount > 0
+                ? { deliveryCount: incarnation.deliveryCount }
+                : {}),
+            }),
+          );
         } catch (error) {
           removePendingSettle(id, pending);
           clearTimeout(timer);
@@ -592,18 +667,32 @@ export class TheMqTrigger implements INodeType {
       });
     };
 
-    const settle = async (action: "ack" | "requeue", id: string): Promise<void> => {
+    const settle = async (
+      action: "ack" | "requeue",
+      id: string,
+      incarnation?: SettleIncarnation,
+    ): Promise<void> => {
       try {
-        await sendSettle(action, id);
+        await sendSettle(action, id, incarnation);
       } catch (error) {
+        // Older servers reject unknown fencing fields with
+        // PROTOCOL_ERROR; retry once unfenced on the same socket.
+        if (incarnation !== undefined && errorMessage(error).includes("PROTOCOL_ERROR")) {
+          await sendSettle(action, id, undefined);
+          return;
+        }
         // Already settled elsewhere — nothing left to do.
         if (!isAlreadySettled(error)) throw error;
       }
     };
 
-    const settleSafely = async (action: "ack" | "requeue", id: string): Promise<void> => {
+    const settleSafely = async (
+      action: "ack" | "requeue",
+      id: string,
+      incarnation?: SettleIncarnation,
+    ): Promise<void> => {
       try {
-        await settle(action, id);
+        await settle(action, id, incarnation);
       } catch (error) {
         // A failed ack must not strand a held message; requeue once.
         if (action !== "ack") {
@@ -611,7 +700,7 @@ export class TheMqTrigger implements INodeType {
           return;
         }
         try {
-          await settle("requeue", id);
+          await settle("requeue", id, incarnation);
         } catch (requeueError) {
           log(
             "error",
@@ -668,15 +757,28 @@ export class TheMqTrigger implements INodeType {
       },
     });
 
+    const awaitRunFailed = async (promise: Promise<IRun>): Promise<boolean> => {
+      try {
+        return runFailed(await promise);
+      } catch {
+        return true;
+      }
+    };
+
     const handleMessage = async (message: DeliveredMessage): Promise<void> => {
       if (closeRequested) return;
       const token = Symbol(message.id);
       inflight.add(token);
+      const incarnation: SettleIncarnation = {
+        socket,
+        consumerId: message.consumerId !== "" ? message.consumerId : activeConsumerId,
+        deliveryCount: message.deliveryCount,
+      };
       try {
         const item = toItem(message);
         if (acknowledgeMode === "immediately") {
           this.emit([[item]]);
-          await settleSafely("ack", message.id);
+          await settleSafely("ack", message.id, incarnation);
           return;
         }
         if (acknowledgeMode === "laterMessageNode") {
@@ -689,35 +791,42 @@ export class TheMqTrigger implements INodeType {
           const first = await Promise.race<RaceResult>([
             responsePromiseHook.promise.then((data): RaceResult => ({
               kind: "hook",
-              real: isAckResponse(data, message, queue),
+              action: isAckResponse(data, message, queue)
+                ? "ack"
+                : isRequeueResponse(data, message, queue)
+                  ? "requeue"
+                  : "other",
             })),
             responsePromise.promise.then((data): RaceResult => ({ kind: "run", data })),
           ]);
-          if (first.kind === "hook" && first.real) {
-            await settleSafely("ack", message.id);
+          if (first.kind === "hook" && first.action === "ack") {
+            await settleSafely("ack", message.id, incarnation);
+          } else if (first.kind === "hook" && first.action === "requeue") {
+            await settleSafely("requeue", message.id, incarnation);
           } else {
-            const run = first.kind === "run" ? first.data : await responsePromise.promise;
-            if (run?.data?.resultData?.error) {
-              await settleSafely("requeue", message.id);
+            const failed =
+              first.kind === "run"
+                ? runFailed(first.data)
+                : await awaitRunFailed(responsePromise.promise);
+            if (failed) {
+              await settleSafely("requeue", message.id, incarnation);
             } else {
-              await settleSafely("ack", message.id);
+              await settleSafely("ack", message.id, incarnation);
             }
           }
           return;
         }
         const responsePromise = this.helpers.createDeferredPromise<IRun>();
         this.emit([[item]], undefined, responsePromise);
-        const run = await responsePromise.promise;
-        if (run?.data?.resultData?.error) {
-          if (acknowledgeMode === "executionFinishesSuccessfully") {
-            await settleSafely("requeue", message.id);
-            return;
-          }
+        const failed = await awaitRunFailed(responsePromise.promise);
+        if (failed && acknowledgeMode === "executionFinishesSuccessfully") {
+          await settleSafely("requeue", message.id, incarnation);
+          return;
         }
-        await settleSafely("ack", message.id);
+        await settleSafely("ack", message.id, incarnation);
       } catch (error) {
         log("error", `message "${message.id}": ${errorMessage(error)}`);
-        await settleSafely("requeue", message.id);
+        await settleSafely("requeue", message.id, incarnation);
       } finally {
         inflight.delete(token);
       }
@@ -795,7 +904,15 @@ export class TheMqTrigger implements INodeType {
           JSON.stringify({
             action: "hello",
             prefetch: helloPrefetch,
-            ...(waitForQueues.length > 0 ? { waitForQueues, waitForQueuesTimeoutMs } : {}),
+            ...(waitForQueues.length > 0
+              ? {
+                  waitForQueues,
+                  ...(waitForQueuesTimeoutMs !== undefined &&
+                  (waitForQueuesTimeoutMs > 0 || timeoutFieldSupported)
+                    ? { waitForQueuesTimeoutMs }
+                    : {}),
+                }
+              : {}),
           }),
         );
         const ready = await waitReady(candidate).catch((error: unknown) => {
@@ -826,6 +943,28 @@ export class TheMqTrigger implements INodeType {
           }
           scheduleReconnect();
         });
+        // Client watchdog: a half-open socket (no RST) would otherwise
+        // hold deadline-free leases until the server heartbeat fires.
+        let lastActivity = Date.now();
+        const activity = (): void => {
+          lastActivity = Date.now();
+        };
+        candidate.on("message", activity);
+        candidate.on("pong", activity);
+        candidate.on("ping", activity);
+        const heartbeatTimer = setInterval(() => {
+          if (Date.now() - lastActivity > 45_000) {
+            candidate.terminate();
+            return;
+          }
+          try {
+            candidate.ping();
+          } catch {
+            // The close handler drives reconnect.
+          }
+        }, 15_000);
+        heartbeatTimer.unref?.();
+        candidate.once("close", () => clearInterval(heartbeatTimer));
         return ready.early;
       } catch (error) {
         if (socket === candidate) socket = undefined;
@@ -841,6 +980,9 @@ export class TheMqTrigger implements INodeType {
 
     /** Re-establish the consumer after a drop; back off while unreachable. */
     const establish = async (): Promise<void> => {
+      // Re-declare so a queue deleted while disconnected is recreated
+      // instead of the hello failing with NOT_FOUND forever.
+      await declareOwnQueue();
       const early = await connectConsumer(prefetch, true);
       if (closeRequested) {
         // Deactivated mid-handshake: drop the fresh connection at once
@@ -943,14 +1085,25 @@ export class TheMqTrigger implements INodeType {
       };
     }
 
-    // Initial connect still throws: misconfiguration (bad URL, bad
-    // token) must fail activation visibly. Only established drops
-    // reconnect. Clean up any partial socket; no closeFunction is returned.
-    try {
-      await establish();
-    } catch (error) {
+    // Initial connect still throws after a bounded retry: transient
+    // outages at publish time must not leave the workflow inactive,
+    // while permanent misconfiguration (bad URL/token) fails visibly.
+    // Clean up any partial socket; no closeFunction is returned.
+    let initialError: unknown;
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      try {
+        await establish();
+        initialError = undefined;
+        break;
+      } catch (error) {
+        initialError = error;
+        if (isFatalConnectionError(error) || attempt === 3) break;
+        await sleep(Math.min(1000 * 2 ** attempt, 8000));
+      }
+    }
+    if (initialError !== undefined) {
       await closeFunction();
-      throw error;
+      throw initialError instanceof Error ? initialError : new Error(errorMessage(initialError));
     }
 
     return {
@@ -981,6 +1134,7 @@ export class TheMqTrigger implements INodeType {
     }
 
     const output: INodeExecutionData[] = [];
+    const saves: Promise<void>[] = [];
     for (const item of items) {
       const json = asJson(item.json);
       const queue = typeof json["queue"] === "string" ? json["queue"] : undefined;
@@ -1001,21 +1155,40 @@ export class TheMqTrigger implements INodeType {
         baseUrl !== ""
       ) {
         // Best-effort; cancellation can still fall back to scanning.
-        await this.helpers.requestWithAuthentication
-          .call(this, "theMqApi", {
-            method: "POST",
-            baseURL: baseUrl,
-            url: `${messagePath(queue, messageId)}/execution`,
-            body: { executionId, consumerId },
-            json: true,
-          })
-          .catch((error: unknown) => {
-            this.logger.warn(
-              `TheMQ Trigger could not save execution id for message "${messageId}": ${errorMessage(error)}`,
-            );
-          });
+        // Saves run concurrently and are bounded so a slow endpoint
+        // cannot stall downstream execution indefinitely.
+        const saveQueue = queue;
+        const saveMessageId = messageId;
+        const saveConsumerId = consumerId;
+        saves.push(
+          (async (): Promise<void> => {
+            for (let attempt = 0; attempt < 3; attempt += 1) {
+              try {
+                await this.helpers.requestWithAuthentication.call(this, "theMqApi", {
+                  method: "POST",
+                  baseURL: baseUrl,
+                  url: `${messagePath(saveQueue, saveMessageId)}/execution`,
+                  body: { executionId, consumerId: saveConsumerId },
+                  timeout: 10_000,
+                  json: true,
+                });
+                return;
+              } catch (error) {
+                if (isRateLimited(error) && attempt < 2) {
+                  await sleep(500 * 2 ** attempt);
+                  continue;
+                }
+                this.logger.warn(
+                  `TheMQ Trigger could not save execution id for message "${saveMessageId}": ${errorMessage(error)}`,
+                );
+                return;
+              }
+            }
+          })(),
+        );
       }
     }
+    await Promise.all(saves);
     return [output];
   }
 }

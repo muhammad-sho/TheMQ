@@ -80,7 +80,7 @@ so clients can detect support instead of probing errors:
 ```json
 {
   "service": "themq",
-  "version": "3.8.2",
+  "version": "3.8.3",
   "capabilities": {
     "waitForQueues": true,
     "waitForQueuesMatch": true,
@@ -198,9 +198,10 @@ publish first).
 - `count` (default 1, capped by `MAX_CONSUME_COUNT`) — bounds this call.
 - `visibilityTimeoutMs` (default `DEFAULT_VISIBILITY_TIMEOUT_MS`) — the
   per-message lease; ack within it or the message is redelivered.
-- `prefetch` (default `DEFAULT_PREFETCH`) — caps the consumer's
-  outstanding leases; a consumer at its cap receives zero messages until
-  it settles some.
+- `prefetch` (default `DEFAULT_PREFETCH`, stored per consumer on first
+  explicit use — omitting it later keeps the stored value) — caps the
+  consumer's outstanding leases; a consumer at its cap receives zero
+  messages until it settles some.
 - `waitForQueues` (optional array, max 20) — hold a message while any
   listed dependency is still pending. The dependency check runs inside
   the atomic consume script, so a gated message is never leased; it is
@@ -358,6 +359,9 @@ deliveries}`). Queue + id identify the message; no owner needed.
   and `ttlMs` delays redelivery (`{id, queue, requeued: true, deadLettered,
 state, availableAt, deliveries}`). The next delivery keeps the same id with
   an incremented `deliveryCount` and `redelivered: true`.
+- Both bodies accept optional lease fencing: `"consumerId"` and
+  `"deliveryCount"` matching the current lease. A mismatch is a `409`
+  stale-lease conflict (the message was redelivered in the meantime).
 - Both bodies accept `{"cancelHolder": true}`. After settling, the broker
   asks the _previous_ lease holder to cancel its workflow (see the
   WebSocket control frame above) and returns `cancelSignaled` in the

@@ -102,8 +102,68 @@ describe("delivery semantics hardening", () => {
     const existing = await system.broker.getMessage("dead", "q:poison");
     expect(existing.data).toEqual({ version: 1 });
     expect(existing.consumerId).toBe("dead1");
-    expect((await system.broker.getMessage("q", "poison")).state).toBe("ready");
+    expect((await system.broker.getMessage("q", "poison")).state).toBe("delayed");
     await system.broker.ack("dead", "q:poison");
+  });
+
+  it("replaces a waiting dead-letter copy with the latest exhausted copy", async () => {
+    await closeTestBroker(system);
+    system = await buildTestBroker(uniquePrefix("dlq-replace"), {
+      MAX_DELIVERY_ATTEMPTS: "1",
+      DEAD_LETTER_QUEUE: "dead",
+    });
+    await system.broker.publish("q", { version: 1 }, { id: "poison" });
+    await system.broker.consume("q", { consumerId: "q1" });
+    await system.broker.requeue("q", "poison");
+    await system.broker.publish("q", { version: 2 }, { id: "poison" });
+    await system.broker.consume("q", { consumerId: "q2" });
+    const moved = await system.broker.requeue("q", "poison");
+    expect(moved).toMatchObject({
+      requeued: false,
+      deadLettered: true,
+      deadLetteredId: "q:poison",
+    });
+    expect((await system.broker.getMessage("dead", "q:poison")).data).toEqual({ version: 2 });
+    await expect(system.broker.getMessage("q", "poison")).rejects.toMatchObject({
+      code: "NOT_FOUND",
+    });
+  });
+
+  it("keeps long dead-letter ids settleable within the message id limit", async () => {
+    await closeTestBroker(system);
+    system = await buildTestBroker(uniquePrefix("dlq-long"), {
+      MAX_DELIVERY_ATTEMPTS: "1",
+      DEAD_LETTER_QUEUE: "dead",
+    });
+    const longId = "x".repeat(500);
+    await system.broker.publish("longq", { v: 1 }, { id: longId });
+    await system.broker.consume("longq", { consumerId: "q1" });
+    const moved = await system.broker.requeue("longq", longId);
+    expect(moved.deadLettered).toBe(true);
+    expect(moved.deadLetteredId).toHaveLength(500);
+    const copy = await system.broker.getMessage("dead", moved.deadLetteredId ?? "");
+    expect(copy.id).toBe(moved.deadLetteredId);
+    await system.broker.consume("dead", { consumerId: "d1" });
+    await system.broker.ack("dead", moved.deadLetteredId ?? "");
+  });
+
+  it("keeps multibyte long dead-letter ids addressable", async () => {
+    await closeTestBroker(system);
+    system = await buildTestBroker(uniquePrefix("dlq-unicode"), {
+      MAX_DELIVERY_ATTEMPTS: "1",
+      DEAD_LETTER_QUEUE: "dead",
+    });
+    const longId = "é".repeat(300);
+    await system.broker.publish("longq", { v: 1 }, { id: longId });
+    await system.broker.consume("longq", { consumerId: "q1" });
+    const moved = await system.broker.requeue("longq", longId);
+    expect(moved.deadLettered).toBe(true);
+    const destId = moved.deadLetteredId ?? "";
+    expect(Buffer.byteLength(destId, "utf8")).toBeLessThanOrEqual(500);
+    const copy = await system.broker.getMessage("dead", destId);
+    expect(copy.id).toBe(destId);
+    await system.broker.consume("dead", { consumerId: "d1" });
+    await system.broker.ack("dead", destId, { consumerId: "d1", deliveryCount: 2 });
   });
 
   it("moves exhausted messages to a dead-letter queue", async () => {

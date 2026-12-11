@@ -1,5 +1,4 @@
 import { generateConsumerId } from "./ids.js";
-import { ApiError } from "../api/errors.js";
 import type { BrokerService } from "./broker.js";
 import type { ConsumedMessage } from "./types.js";
 import { waitForQueuesEntryQueue, type WaitForQueuesEntry } from "./types.js";
@@ -25,7 +24,9 @@ export interface SubscriberOptions {
   /** Release a gated message after this many ms (0 = wait forever). */
   waitForQueuesTimeoutMs?: number | undefined;
   /** Called once per delivered message; throwing marks the subscriber broken. */
-  send: (message: OutgoingMessage) => void;
+  send: (message: OutgoingMessage) => void | Promise<void>;
+  /** Route-internal: register only; the caller fills after sending ready. */
+  deferInitialFill?: boolean | undefined;
   /** Whether this consumer can stop the workflow processing a message. */
   cancelExecution?: boolean | undefined;
   /** Ask the consumer to cancel the workflow holding `messageId`. */
@@ -52,14 +53,21 @@ interface Subscriber extends SubscriberHandle {
   prefetch: number;
   waitForQueues: WaitForQueuesEntry[];
   waitForQueuesTimeoutMs?: number | undefined;
-  send: (message: OutgoingMessage) => void;
+  send: (message: OutgoingMessage) => void | Promise<void>;
   cancelExecution: boolean;
   notifyCancel?:
     ((messageId: string, deliveryCount: number, exceptExecutionId?: string) => void) | undefined;
   close?: (() => void) | undefined;
+  /** Inherited pending incarnations (`id:deliveryCount`) already framed. */
+  sentPending?: Set<string> | undefined;
+  /** Every inherited pending lease has been framed to this registration. */
+  pendingResendComplete?: boolean | undefined;
 }
 
 let nextToken = 1;
+
+/** How often gated subscribers with a timeout are re-attempted. */
+const GATE_REFILL_INTERVAL_MS = 1000;
 
 /**
  * Push delivery for persistent consumers. Flow control stays server-side:
@@ -72,8 +80,11 @@ export class SubscriptionManager {
   private readonly dependents = new Map<string, Set<Subscriber>>();
   /** Cancellation already completed for removed registration tokens. */
   private readonly cancelledTokens = new Set<number>();
+  /** Serializes fills per queue+consumer so incarnations cannot race. */
+  private readonly fillChains = new Map<string, Promise<void>>();
   private unsubscribeChange: (() => void) | undefined;
   private unsubscribeDelete: (() => void) | undefined;
+  private gatedTimer: ReturnType<typeof setInterval> | undefined;
 
   constructor(
     private readonly broker: BrokerService,
@@ -95,6 +106,15 @@ export class SubscriptionManager {
       // A deleted queue can no longer hold a dependency message.
       void this.fillDependents(queue);
     });
+    // Dependency timeouts are only evaluated during a consume attempt;
+    // periodically re-attempt gated heads so they can release on time
+    // even when no dependency traffic arrives.
+    this.gatedTimer = setInterval(() => {
+      void this.refillGated().catch((err: unknown) => {
+        this.logger?.warn({ err, event: "gated-refill-failed" }, "Gated refill failed");
+      });
+    }, GATE_REFILL_INTERVAL_MS);
+    this.gatedTimer.unref?.();
   }
 
   detach(): void {
@@ -102,6 +122,10 @@ export class SubscriptionManager {
     this.unsubscribeChange = undefined;
     this.unsubscribeDelete?.();
     this.unsubscribeDelete = undefined;
+    if (this.gatedTimer) {
+      clearInterval(this.gatedTimer);
+      this.gatedTimer = undefined;
+    }
   }
 
   /**
@@ -139,7 +163,7 @@ export class SubscriptionManager {
     this.indexDependencies(subscriber);
     this.warnOnDependencyCycle(subscriber);
     try {
-      await this.fillSubscriber(subscriber);
+      if (options.deferInitialFill !== true) await this.fillSubscriber(subscriber);
     } catch (err) {
       // Only a stale failed fill may clean up; never erase a live
       // replacement registered with the same consumer id.
@@ -193,16 +217,19 @@ export class SubscriptionManager {
         token: current.token,
       });
     }
-    const result = await this.broker.cancelConsumer(queue, consumerId);
-    if (current !== undefined) this.cancelledTokens.add(current.token);
-    if (closeTransport) {
-      try {
-        current?.close?.();
-      } catch {
-        // Closing an already-closed transport is harmless.
+    try {
+      const result = await this.broker.cancelConsumer(queue, consumerId);
+      if (current !== undefined) this.cancelledTokens.add(current.token);
+      return result;
+    } finally {
+      if (closeTransport) {
+        try {
+          current?.close?.();
+        } catch {
+          // Closing an already-closed transport is harmless.
+        }
       }
     }
-    return result;
   }
 
   /** Whether `handle` belonged to an already-completed cancellation. */
@@ -213,10 +240,59 @@ export class SubscriptionManager {
   }
 
   /** Deliver newly available messages to one consumer (ack top-up). */
-  async fillConsumer(handle: SubscriberHandle): Promise<void> {
+  async fillConsumer(handle: SubscriberHandle, fatal = true): Promise<void> {
     const subscriber = this.subscribers.get(handle.queue)?.get(handle.consumerId);
     if (!subscriber || subscriber.token !== handle.token) return;
-    await this.fillSubscriber(subscriber);
+    try {
+      await this.fillSubscriber(subscriber);
+    } catch (err) {
+      if (fatal) await this.failSubscriber(subscriber);
+      throw err;
+    }
+  }
+
+  private isCurrent(subscriber: Subscriber): boolean {
+    return this.subscribers.get(subscriber.queue)?.get(subscriber.consumerId) === subscriber;
+  }
+
+  /**
+   * A fill failed after the broker may have leased messages. The delivery
+   * state is uncertain, so cancel this registration's leases and close its
+   * transport instead of leaving phantom leases on a live subscriber.
+   */
+  private async failSubscriber(subscriber: Subscriber): Promise<void> {
+    if (!this.isCurrent(subscriber)) return;
+    try {
+      await this.cancelConsumer(subscriber.queue, subscriber.consumerId, true, subscriber.token);
+    } catch (err) {
+      this.logger?.warn(
+        { err, queue: subscriber.queue, consumer: subscriber.consumerId, event: "fill-failed" },
+        "Subscription fill cleanup failed",
+      );
+    }
+  }
+
+  private async refillGated(): Promise<void> {
+    const gated: Subscriber[] = [];
+    for (const byConsumer of this.subscribers.values()) {
+      for (const subscriber of byConsumer.values()) {
+        if (subscriber.waitForQueues.length > 0 && (subscriber.waitForQueuesTimeoutMs ?? 0) > 0) {
+          gated.push(subscriber);
+        }
+      }
+    }
+    for (const subscriber of gated) {
+      if (!this.isCurrent(subscriber)) continue;
+      try {
+        await this.fillSubscriber(subscriber);
+      } catch (err) {
+        this.logger?.warn(
+          { err, queue: subscriber.queue, consumer: subscriber.consumerId, event: "fill-failed" },
+          "Subscription fill failed",
+        );
+        await this.failSubscriber(subscriber);
+      }
+    }
   }
 
   /**
@@ -312,6 +388,7 @@ export class SubscriptionManager {
           { err, queue, consumer: subscriber.consumerId, event: "fill-failed" },
           "Subscription fill failed",
         );
+        await this.failSubscriber(subscriber);
       }
     }
   }
@@ -334,6 +411,7 @@ export class SubscriptionManager {
           },
           "Dependency fill failed",
         );
+        await this.failSubscriber(subscriber);
       }
     }
   }
@@ -404,51 +482,124 @@ export class SubscriptionManager {
     }
   }
 
+  /** Serialize fills per queue+consumer so incarnations cannot race. */
   private async fillSubscriber(subscriber: Subscriber): Promise<void> {
+    const key = `${subscriber.queue}\0${subscriber.consumerId}`;
+    const previous = this.fillChains.get(key) ?? Promise.resolve();
+    const task = previous
+      .catch(() => undefined)
+      .then(async () => this.fillSubscriberLocked(subscriber));
+    this.fillChains.set(key, task);
+    try {
+      await task;
+    } finally {
+      if (this.fillChains.get(key) === task) this.fillChains.delete(key);
+    }
+  }
+
+  private async fillSubscriberLocked(subscriber: Subscriber): Promise<void> {
+    if (!this.isCurrent(subscriber)) return;
+    let deliveredTotal = 0;
+    // Reconnect resend: leases made under this consumerId by a previous
+    // socket were never framed to this registration. Send the unsent
+    // incarnations up to capacity; leftovers wait for later fills after
+    // acks free slots (tracked per id:deliveryCount, pruned to fetched).
+    if (subscriber.pendingResendComplete !== true) {
+      subscriber.sentPending ??= new Set<string>();
+      const sent = subscriber.sentPending;
+      const { messages: pending, totalPending } = await this.broker.listPendingMessages(
+        subscriber.queue,
+        subscriber.consumerId,
+        Math.max(1, subscriber.prefetch),
+      );
+      const pendingKeys = new Set(pending.map((m) => `${m.id}:${m.deliveryCount}`));
+      for (const key of [...sent]) {
+        if (!pendingKeys.has(key)) sent.delete(key);
+      }
+      let framed = pending.filter((m) => sent.has(`${m.id}:${m.deliveryCount}`)).length;
+      for (const message of pending) {
+        if (!this.isCurrent(subscriber)) return;
+        const incarnationKey = `${message.id}:${message.deliveryCount}`;
+        if (sent.has(incarnationKey)) continue;
+        if (framed >= subscriber.prefetch) break;
+        if (message.visibleAt > 0) {
+          const cleared = await this.broker.clearLeaseDeadline(
+            subscriber.queue,
+            message.id,
+            subscriber.consumerId,
+            message.deliveryCount,
+          );
+          if (!cleared) continue;
+        }
+        await subscriber.send({
+          ...message,
+          visibleAt: 0,
+          queue: subscriber.queue,
+          consumerId: subscriber.consumerId,
+        });
+        sent.add(incarnationKey);
+        framed += 1;
+      }
+      deliveredTotal = Math.max(totalPending, framed);
+      subscriber.pendingResendComplete = totalPending === pending.length && framed >= totalPending;
+      if (deliveredTotal >= subscriber.prefetch) return;
+    }
     // One atomic consume per pass, capped by prefetch. Loop while a full
     // batch arrives: the HTTP count cap may sit below the prefetch.
-    let deliveredTotal = 0;
     for (;;) {
-      let result: { messages: ConsumedMessage[] };
-      try {
-        // Persistent deliveries never expire: held until acked,
-        // requeued, or disconnected (RabbitMQ manual-ack semantics).
-        const count = Math.max(1, subscriber.prefetch - deliveredTotal);
-        result = await this.broker.consume(subscriber.queue, {
-          consumerId: subscriber.consumerId,
-          count,
-          prefetch: subscriber.prefetch,
-          noExpiry: true,
-          ...(subscriber.waitForQueues.length > 0
-            ? { waitForQueues: subscriber.waitForQueues }
-            : {}),
-          ...(subscriber.waitForQueuesTimeoutMs !== undefined
-            ? { waitForQueuesTimeoutMs: subscriber.waitForQueuesTimeoutMs }
-            : {}),
-        });
-      } catch (err) {
-        if (err instanceof ApiError && err.code === "NOT_FOUND") {
-          // Queue vanished mid-subscription; the route closes the socket.
-          this.remove(subscriber);
-        }
-        throw err;
-      }
+      if (!this.isCurrent(subscriber)) return;
+      // Persistent deliveries never expire: held until acked, requeued,
+      // or disconnected (RabbitMQ manual-ack semantics). Callers fail
+      // the subscriber (remove + cancel + close) on any throw here.
+      const count = Math.max(1, subscriber.prefetch - deliveredTotal);
+      const result = await this.broker.consume(subscriber.queue, {
+        consumerId: subscriber.consumerId,
+        count,
+        prefetch: subscriber.prefetch,
+        noExpiry: true,
+        ...(subscriber.waitForQueues.length > 0 ? { waitForQueues: subscriber.waitForQueues } : {}),
+        ...(subscriber.waitForQueuesTimeoutMs !== undefined
+          ? { waitForQueuesTimeoutMs: subscriber.waitForQueuesTimeoutMs }
+          : {}),
+      });
       if (result.messages.length === 0) return;
+      if (!this.isCurrent(subscriber)) {
+        // Replaced mid-consume: hand the just-leased batch back instead
+        // of leaking it under the shared consumerId. Fencing pins the
+        // exact incarnations this fill leased.
+        for (const message of result.messages) {
+          await this.broker
+            .requeue(subscriber.queue, message.id, {
+              consumerId: subscriber.consumerId,
+              deliveryCount: message.deliveryCount,
+            })
+            .catch((err: unknown) => {
+              this.logger?.warn(
+                {
+                  err,
+                  queue: subscriber.queue,
+                  consumer: subscriber.consumerId,
+                  message: message.id,
+                },
+                "Requeue of replaced fill batch failed",
+              );
+            });
+        }
+        return;
+      }
       for (const message of result.messages) {
         try {
-          subscriber.send({
+          await subscriber.send({
             ...message,
             queue: subscriber.queue,
             consumerId: subscriber.consumerId,
           });
         } catch (err) {
-          // Broken socket: its close handler cancels the consumer, so
-          // leases requeue on disconnect.
+          // Broken socket: callers cancel the consumer so leases requeue.
           this.logger?.warn(
             { err, queue: subscriber.queue, consumer: subscriber.consumerId },
             "Subscriber send failed; dropping subscription",
           );
-          this.remove(subscriber);
           throw err;
         }
       }

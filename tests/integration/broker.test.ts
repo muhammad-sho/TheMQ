@@ -39,7 +39,10 @@ describe("broker queues", () => {
     expect(second.created).toBe(false);
 
     const queues = await system.broker.listQueues();
-    expect(queues).toEqual([{ queue: "orders", ready: 0, delayed: 0, unacked: 0, consumers: 0 }]);
+    expect(queues).toEqual({
+      queues: [{ queue: "orders", ready: 0, delayed: 0, unacked: 0, consumers: 0 }],
+      truncated: false,
+    });
   });
 
   it("returns NOT_FOUND for unknown queues", async () => {
@@ -68,14 +71,14 @@ describe("broker queues", () => {
     await system.broker.consume("temp", { consumerId: "c1" });
     await system.broker.deleteQueue("temp");
     await expectCode(system.broker.getQueue("temp"), "NOT_FOUND");
-    expect(await system.broker.listQueues()).toEqual([]);
+    expect(await system.broker.listQueues()).toEqual({ queues: [], truncated: false });
     await expectCode(system.broker.consume("temp"), "NOT_FOUND");
   });
 
   it("supports queue names with spaces and glob characters", async () => {
     await system.broker.publish("my queue", { a: 1 }, { id: "msg_space" });
     await system.broker.publish("q*test[1]", { b: 2 }, { id: "msg_glob" });
-    const names = (await system.broker.listQueues()).map((q) => q.queue).sort();
+    const names = (await system.broker.listQueues()).queues.map((q) => q.queue).sort();
     expect(names).toEqual(["my queue", "q*test[1]"]);
     await system.broker.deleteQueue("q*test[1]");
     await expectCode(system.broker.getQueue("q*test[1]"), "NOT_FOUND");
@@ -264,6 +267,27 @@ describe("broker publish/consume/ack", () => {
     await expectCode(system.broker.getMessage("q", published.id), "NOT_FOUND");
     expect((await system.broker.getQueue("q")).acked).toBe(1);
     await expectCode(system.broker.ack("q", "msg_missing"), "NOT_FOUND");
+  });
+
+  it("rejects stale ack/requeue attempts that do not match the lease incarnation", async () => {
+    await system.broker.publish("q", { v: 1 }, { id: "msg_fence" });
+    await system.broker.consume("q", { consumerId: "owner-1" });
+    await expectCode(
+      system.broker.ack("q", "msg_fence", { consumerId: "someone-else", deliveryCount: 1 }),
+      "CONFLICT",
+    );
+    await expectCode(
+      system.broker.requeue("q", "msg_fence", { consumerId: "owner-1", deliveryCount: 99 }),
+      "CONFLICT",
+    );
+    const requeued = await system.broker.requeue("q", "msg_fence", {
+      consumerId: "owner-1",
+      deliveryCount: 1,
+    });
+    expect(requeued.requeued).toBe(true);
+    const again = await system.broker.consume("q", { consumerId: "owner-2" });
+    expect(again.messages[0]?.deliveryCount).toBe(2);
+    await system.broker.ack("q", "msg_fence", { consumerId: "owner-2", deliveryCount: 2 });
   });
 
   it("requeues leased messages for redelivery", async () => {

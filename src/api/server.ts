@@ -67,7 +67,9 @@ export async function buildApp(services: ApiServices): Promise<AppInstance> {
   const app = fastify({
     loggerInstance: logger,
     forceCloseConnections: true,
-    bodyLimit: config.maxMessageBytes,
+    // Payload cap is on `data` alone; leave envelope headroom so a
+    // max-size payload plus id/options fields is not rejected early.
+    bodyLimit: config.maxMessageBytes + 4096,
     // Trust X-Forwarded-* only when explicitly deployed behind a proxy;
     // otherwise clients could spoof their rate-limit identity.
     trustProxy: config.trustProxy,
@@ -90,7 +92,7 @@ export async function buildApp(services: ApiServices): Promise<AppInstance> {
   // Cap inbound frames at the same limit as HTTP bodies; `ws` otherwise
   // accepts ~100 MiB per frame by default.
   await app.register(websocket, {
-    options: { maxPayload: config.maxMessageBytes },
+    options: { maxPayload: config.maxMessageBytes + 4096 },
   });
 
   app.addHook("onRequest", async (request, reply) => {

@@ -236,6 +236,31 @@ describe("waitForQueues dynamic data matching", () => {
     ).toBe(1); // broker filters own queue defensively
   });
 
+  it("matches only the named dependency queue when its name contains glob characters", async () => {
+    const entry = { queue: "a[bc]", match: { key: "k", value: "V" } };
+    // Same data in a lookalike queue must not block.
+    await system.broker.publish("ab", { k: "V" }, { id: "lookalike" });
+    await system.broker.publish("primary", {}, { id: "s1" });
+    expect(
+      (
+        await system.broker.consume("primary", { consumerId: "c1", waitForQueues: [entry] })
+      ).messages.map((m) => m.id),
+    ).toEqual(["s1"]);
+    // Data in the actual glob-named queue must block.
+    await system.broker.publish("a[bc]", { k: "V" }, { id: "real" });
+    await system.broker.publish("primary", {}, { id: "s2" });
+    expect(
+      (await system.broker.consume("primary", { consumerId: "c2", waitForQueues: [entry] }))
+        .messages,
+    ).toEqual([]);
+    await system.broker.deleteMessage("a[bc]", "real");
+    expect(
+      (
+        await system.broker.consume("primary", { consumerId: "c2", waitForQueues: [entry] })
+      ).messages.map((m) => m.id),
+    ).toEqual(["s2"]);
+  });
+
   it("matching does not change source id/data", async () => {
     await system.broker.publish("primary", { id: "x", k: 1 }, { id: "s" });
     await system.broker.publish("Q", { k: 1 }, { id: "other" });

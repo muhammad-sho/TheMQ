@@ -14,18 +14,22 @@ export async function recoverOrphanedLeases(
   broker: BrokerService,
   logger: Logger,
 ): Promise<number> {
-  const queues = await broker.knownQueues();
   let recovered = 0;
-  for (const queue of queues) {
-    try {
-      const { requeued } = await broker.requeueOrphanedLeases(queue);
-      recovered += requeued;
-    } catch (err) {
-      // A queue can disappear while recovery pages through its members.
-      if (err instanceof ApiError && err.code === "NOT_FOUND") continue;
-      throw err;
+  let cursor = "0";
+  do {
+    const page = await broker.knownQueuesPage(cursor);
+    cursor = page.nextCursor;
+    for (const queue of page.queues) {
+      try {
+        const { requeued } = await broker.requeueOrphanedLeases(queue);
+        recovered += requeued;
+      } catch (err) {
+        // A queue can disappear while recovery pages through its members.
+        if (err instanceof ApiError && err.code === "NOT_FOUND") continue;
+        throw err;
+      }
     }
-  }
+  } while (cursor !== "0");
   if (recovered > 0) {
     logger.info({ event: "orphans-recovered", requeued: recovered }, "Recovered orphaned leases");
   }

@@ -46,6 +46,10 @@ curl http://localhost:3000/health/ready   # Redis reachable
   replicas; scale Redis first if needed.
 - **Persist Redis.** The shipped Compose file bind-mounts `./data/redis`.
   Without a volume, a Redis container replacement loses all queues.
+- **Use `noeviction`.** TheMQ state spans several Redis keys per message;
+  an `allkeys-*` eviction policy can silently evict part of a message and
+  strand or lose it. Keep the default `noeviction` (or enable
+  `REDIS_TUNING=true` on a dedicated Redis, which sets it).
 - **Back up `./data/redis`.** That folder is the entire system state.
   Stop writes (or snapshot the volume) before copying.
 - **Size Redis.** Set `REDIS_MAXMEMORY_MB` (and `REDIS_TUNING=true`

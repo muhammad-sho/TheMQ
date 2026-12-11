@@ -11,8 +11,8 @@ export function registerQueueRoutes(app: AppInstance, services: ApiServices): vo
   });
 
   app.get("/queues", async () => {
-    const queues = await broker.listQueues();
-    return { queues };
+    const { queues, truncated } = await broker.listQueues();
+    return { queues, truncated };
   });
 
   app.get("/queues/:queue", async (request) => {

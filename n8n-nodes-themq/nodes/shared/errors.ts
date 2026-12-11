@@ -43,11 +43,23 @@ export function apiCodeOf(error: unknown): string | undefined {
   return undefined;
 }
 
-/** Permanent connection failures (bad credentials, gone queue): surface, don't loop. */
+/** Permanent connection failures (bad credentials/protocol): surface, don't loop. */
 export function isFatalConnectionError(error: unknown): boolean {
-  return /unauthorized|unauthenticated|protocol_error|NOT_FOUND|Unexpected server response:\s*401|\bcode 4400\b|\bcode 4404\b|\bcode 4410\b/i.test(
-    errorMessage(error),
+  const message = errorMessage(error);
+  return (
+    /^(TheMQ (UNAUTHENTICATED|PROTOCOL_ERROR|VALIDATION_ERROR):|TheMQ rejected the connection|Unexpected server response:\s*401)/.test(
+      message,
+    ) || /\(code 4400\)/.test(message)
   );
+}
+
+/** HTTP 429 from any client or transport shape. */
+export function isRateLimited(error: unknown): boolean {
+  if (typeof error === "object" && error !== null) {
+    const httpCode = (error as { httpCode?: unknown }).httpCode;
+    if (httpCode === 429 || httpCode === "429") return true;
+  }
+  return /\b429\b|rate limit/i.test(errorMessage(error));
 }
 
 /** A message the broker failed to settle because it is already gone. */

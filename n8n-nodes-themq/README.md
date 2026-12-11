@@ -91,12 +91,12 @@ or it comes back. There is **no deadline** — like a RabbitMQ manual-ack
 consumer, the broker holds the message however long the workflow takes. When
 the acknowledgement happens depends on this mode:
 
-| Mode                                | Acknowledged when                                  | If the execution fails                                                    |
-| ----------------------------------- | -------------------------------------------------- | ------------------------------------------------------------------------- |
-| **Immediately**                     | As soon as the message arrives                     | The message is already acknowledged, so the failure cannot return it.     |
-| **Execution Finishes**              | The execution ends, whether it succeeded or failed | Already acknowledged; the failure cannot return it.                       |
-| **Execution Finishes Successfully** | The execution succeeds                             | The message returns to the queue and is delivered again.                  |
-| **Specified Later in Workflow**     | A **TheMQ → Acknowledge** node runs                | If the run ends without an ack: success acknowledges, failure returns it. |
+| Mode                                | Acknowledged when                                  | If the execution fails                                                                                                                                     |
+| ----------------------------------- | -------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Immediately**                     | As soon as the message arrives                     | The message is already acknowledged, so the failure cannot return it.                                                                                      |
+| **Execution Finishes**              | The execution ends, whether it succeeded or failed | Already acknowledged; the failure cannot return it.                                                                                                        |
+| **Execution Finishes Successfully** | The execution succeeds                             | The message returns to the queue and is delivered again.                                                                                                   |
+| **Specified Later in Workflow**     | A **TheMQ → Acknowledge** node runs                | If the run ends without an ack/requeue: success acknowledges, failure returns it. A failure _after_ the Ack/Requeue node runs cannot undo that settlement. |
 
 **Immediately** has no concurrency limit (RabbitMQ auto-ack), so **Max
 Concurrent Executions** is hidden in that mode.
@@ -109,6 +109,14 @@ deleted queue, protocol errors) deactivates it with an error.
 
 Delivery is at-least-once: keep your workflow idempotent if duplicates would
 hurt.
+
+> **Manual test runs consume real messages.** “Execute step” in the editor
+> leases the oldest message from the same queue and settles it like a
+> production run. Use a dedicated test queue for manual testing. Likewise,
+> any client holding the API token can ack/requeue/delete any message by
+> queue + ID — there is no per-consumer ownership on those endpoints; the
+> optional `consumerId`/`deliveryCount` fencing fields only reject settles
+> whose lease incarnation no longer matches.
 
 ### Max Concurrent Executions
 
@@ -238,7 +246,10 @@ Four operations for publishing and settling messages:
 | **Delete Message** | Removes a waiting message before delivery.                       |
 
 **Publish** also needs **Message Data**; **Delay (Ms)** hides the message
-until it is due. **Acknowledge**, **Requeue**, and **Delete Message** default
+until it is due. Unlike the settle operations, Publish does **not** safely
+inherit Queue/Message ID/Message Data from a trigger item (its defaults
+would reuse the consumed message’s ID with placeholder data) — set them
+explicitly. **Acknowledge**, **Requeue**, and **Delete Message** default
 Queue and Message ID to the trigger item, so a connected workflow needs no
 extra wiring.
 

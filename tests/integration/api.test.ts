@@ -143,7 +143,7 @@ describe("broker HTTP API", () => {
     expect((await consume()).messages.map((m) => m.id)).not.toContain("terms");
 
     // Unknown requeue fields and bad delays are validation errors.
-    res = await post("terms", "requeue", { consumerId: "c1" });
+    res = await post("terms", "requeue", { bogus: true });
     expect(res.status).toBe(400);
     res = await post("terms", "requeue", { ttlMs: -1 });
     expect(res.status).toBe(400);
@@ -352,7 +352,7 @@ describe("broker HTTP limits", () => {
       const res = await fetch(`${base}/queues/big/messages`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ id: "too-big", data: "x".repeat(4096) }),
+        body: JSON.stringify({ id: "too-big", data: "x".repeat(8192) }),
       });
       // 413 (not the broker 400): the HTTP body cap fired first, proving
       // the MAX_MESSAGE_BYTES wiring holds end to end.

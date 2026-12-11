@@ -13,6 +13,7 @@ import type { BrokerService } from "./broker.js";
 export class QueueSweeper {
   private timer: ReturnType<typeof setInterval> | undefined;
   private ticking = false;
+  private queueCursor = "0";
 
   constructor(
     private readonly broker: BrokerService,
@@ -41,8 +42,11 @@ export class QueueSweeper {
     if (this.ticking) return;
     this.ticking = true;
     try {
-      const queues = await this.broker.knownQueues();
-      for (const queue of queues) {
+      // Rotate through the registry a page at a time so fleets larger
+      // than one sweep pass still make progress on every queue.
+      const page = await this.broker.knownQueuesPage(this.queueCursor);
+      this.queueCursor = page.nextCursor;
+      for (const queue of page.queues) {
         try {
           await this.broker.sweep(queue);
         } catch (err) {
