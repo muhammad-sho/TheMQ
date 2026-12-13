@@ -78,13 +78,15 @@ async function startServer() {
   return { wss, port, hellos, settles };
 }
 
-function context(baseUrl, options, emitted, mode = "manual") {
+function context(baseUrl, options, emitted, mode = "manual", extraParams = {}) {
   const httpCalls = [];
   return {
     httpCalls,
     getNodeParameter: (name, _index, fallback) => {
+      if (name in extraParams) return extraParams[name];
       if (name === "queue") return "q";
       if (name === "options") return options;
+      if (name === "waitForQueues") return {};
       return fallback;
     },
     getNode: () => ({
@@ -114,6 +116,7 @@ function context(baseUrl, options, emitted, mode = "manual") {
               waitForQueues: true,
               waitForQueuesMatch: true,
               waitForQueuesMatchValueFrom: true,
+              waitForQueuesTimeout: true,
             },
           };
         },
@@ -431,6 +434,129 @@ test("activation never probes dependency queues; the gate is evaluated at delive
       [],
     );
     assert.ok(ctx.httpCalls.some((c) => c.method === "PUT" && c.url === "/queues/q"));
+  } finally {
+    server.wss.close();
+  }
+});
+
+test("Wait for Queues is one grouped setting; the Options collection no longer carries wait fields", () => {
+  const properties = new TheMqTrigger().description.properties;
+  const grouped = properties.find((p) => p.name === "waitForQueues");
+  assert.ok(grouped, "grouped waitForQueues property exists");
+  assert.equal(grouped.type, "fixedCollection");
+  assert.deepEqual(
+    grouped.options[0].values.map((v) => v.name),
+    ["queues", "matchKey", "matchMode", "matchValue", "matchValueFrom", "timeoutMs"],
+  );
+  const collection = properties.find((p) => p.name === "options");
+  assert.deepEqual(
+    collection.options.map((o) => o.name),
+    ["acknowledge", "maxConcurrentExecutions"],
+  );
+});
+
+test("grouped Wait for Queues drives the hello on its own", async () => {
+  const server = await startServer();
+  const emitted = [];
+  try {
+    const trigger = new TheMqTrigger();
+    const ctx = context(
+      `http://127.0.0.1:${server.port}`,
+      { acknowledge: "immediately" },
+      emitted,
+      "production",
+      {
+        waitForQueues: {
+          waitForQueues: {
+            queues: "steps",
+            matchKey: "parentId",
+            matchMode: "messageId",
+            matchValue: null,
+            matchValueFrom: "",
+            timeoutMs: 5000,
+          },
+        },
+      },
+    );
+    const response = await trigger.trigger.call(ctx);
+    await new Promise((r) => setTimeout(r, 50));
+    await response.closeFunction();
+    assert.deepEqual(server.hellos[0].waitForQueues, [
+      { queue: "steps", match: { key: "parentId", valueFrom: "id" } },
+    ]);
+    assert.equal(server.hellos[0].waitForQueuesTimeoutMs, 5000);
+  } finally {
+    server.wss.close();
+  }
+});
+
+test("grouped Wait for Queues takes precedence over legacy Options fields; timeout 0 is omitted", async () => {
+  const server = await startServer();
+  const emitted = [];
+  try {
+    const trigger = new TheMqTrigger();
+    const ctx = context(
+      `http://127.0.0.1:${server.port}`,
+      {
+        acknowledge: "immediately",
+        waitForQueues: "legacy-q",
+        waitForQueuesMatchKey: "legacyKey",
+        waitForQueuesTimeoutMs: 9000,
+      },
+      emitted,
+      "production",
+      {
+        waitForQueues: {
+          waitForQueues: {
+            queues: "grouped-q",
+            matchKey: "",
+            matchMode: "messageId",
+            matchValue: null,
+            matchValueFrom: "",
+            timeoutMs: 0,
+          },
+        },
+      },
+    );
+    const response = await trigger.trigger.call(ctx);
+    await new Promise((r) => setTimeout(r, 50));
+    await response.closeFunction();
+    assert.deepEqual(server.hellos[0].waitForQueues, ["grouped-q"]);
+    assert.ok(!("waitForQueuesTimeoutMs" in server.hellos[0]));
+  } finally {
+    server.wss.close();
+  }
+});
+
+test("grouped literal mode accepts an explicit null Match Value", async () => {
+  const server = await startServer();
+  const emitted = [];
+  try {
+    const trigger = new TheMqTrigger();
+    const ctx = context(
+      `http://127.0.0.1:${server.port}`,
+      { acknowledge: "immediately" },
+      emitted,
+      "production",
+      {
+        waitForQueues: {
+          waitForQueues: {
+            queues: "fallback",
+            matchKey: "k",
+            matchMode: "literal",
+            matchValue: null,
+            matchValueFrom: "",
+            timeoutMs: 0,
+          },
+        },
+      },
+    );
+    const response = await trigger.trigger.call(ctx);
+    await new Promise((r) => setTimeout(r, 50));
+    await response.closeFunction();
+    assert.deepEqual(server.hellos[0].waitForQueues, [
+      { queue: "fallback", match: { key: "k", value: null } },
+    ]);
   } finally {
     server.wss.close();
   }

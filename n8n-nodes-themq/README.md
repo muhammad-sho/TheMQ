@@ -131,9 +131,11 @@ Use this when a message on this queue must wait for work in other
 queues before it is processed — each message is gated individually, by
 its own dependencies.
 
-Set **Wait for Queues** to one or more comma-separated queue names. The
-TheMQ broker checks those queues before it hands the message to the
-trigger:
+Add the **Wait for Queues** setting on the trigger node itself (not in
+Options) — its queues, match key/mode/value, and timeout fields all
+appear together in that one group. Set **Queues** to one or more
+comma-separated queue names. The TheMQ broker checks those queues
+before it hands the message to the trigger:
 
 - With no **Match Key**, a queue holds the message while it has a
   pending copy with the **same message ID**. Missing or acknowledged
@@ -172,8 +174,9 @@ matched value. The most common form needs no other field:
   (any JSON) instead.
 - **Derived From This Message** — derive the value from this message
   via **Match Value From** (e.g. `id` or `data.<key>`).
-- **Wait for Queues Timeout (Ms)** — release a stuck gate after this many
-  milliseconds; `0` waits forever.
+- **Wait Timeout (Ms)** — release a stuck gate after this many
+  milliseconds; `0` uses the server default (itself wait-forever unless
+  configured).
 
 With a match key, the node sends `waitForQueues` object entries
 `{queue, match:{key, value}}` / `{queue, match:{key, valueFrom}}`;

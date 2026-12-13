@@ -35,16 +35,16 @@ type AcknowledgeMode =
 interface TriggerOptions {
   acknowledge?: AcknowledgeMode;
   maxConcurrentExecutions?: number;
+  /**
+   * Wait fields below are read only as a fallback for workflows saved
+   * before the grouped Wait for Queues setting existed; the grouped
+   * setting (its own top-level parameter) takes precedence when present.
+   */
   waitForQueues?: string;
-  /** Optional dynamic match applied to every selected dependency queue. */
   waitForQueuesMatchKey?: string;
-  /** How the matched value is obtained; absent derives from the legacy fields. */
   waitForQueuesMatchMode?: string;
-  /** Literal JSON value to match (mode `literal`). */
   waitForQueuesMatchValue?: unknown;
-  /** Derive match value from source message, e.g. `id` or `data.<key>` (mode `valueFrom`). */
   waitForQueuesMatchValueFrom?: string;
-  /** Release a dependency-gated message after this many ms (0 = wait forever). */
   waitForQueuesTimeoutMs?: number;
 }
 
@@ -178,6 +178,98 @@ export class TheMqTrigger implements INodeType {
         description: "The name of the queue to listen to (declared automatically if missing)",
       },
       {
+        // One grouped setting: adding it shows every wait-related field
+        // together, instead of hunting through the Options collection.
+        displayName: "Wait for Queues",
+        name: "waitForQueues",
+        type: "fixedCollection",
+        typeOptions: { multipleValues: false },
+        default: {},
+        placeholder: "Add Wait for Queues",
+        description:
+          "Withhold each message until the queues below release it. The broker checks atomically at delivery time (no polling) and keeps gated messages unleased; later messages whose dependencies are clear are delivered meanwhile. Leave unset to disable. Requires TheMQ 3.4.0+.",
+        options: [
+          {
+            name: "waitForQueues",
+            displayName: "Wait for Queues",
+            values: [
+              {
+                displayName: "Queues",
+                name: "queues",
+                type: "string",
+                default: "",
+                placeholder: "queue-a, queue-b",
+                description:
+                  "Comma-separated queues to wait for. Empty or not-yet-existing queues release immediately — the gate is only evaluated when a message is about to be delivered.",
+              },
+              {
+                displayName: "Match Key",
+                name: "matchKey",
+                type: "string",
+                default: "",
+                description:
+                  "Optional. Hold while a listed queue has a pending message whose `data` value at this key/path equals the matched value (see Match Mode). The key is inside the dependency message's data — e.g. `parentId`, without a `data.` prefix. Leave empty for same-id matching.",
+              },
+              {
+                displayName: "Match Mode",
+                name: "matchMode",
+                type: "options",
+                default: "messageId",
+                options: [
+                  {
+                    name: "Equals This Message's ID",
+                    value: "messageId",
+                    description:
+                      "Hold while a pending dependency message's Match Key equals this message's own ID (many dependency messages can point back to one message)",
+                    action: "Match this message's ID",
+                  },
+                  {
+                    name: "Equals Match Value",
+                    value: "literal",
+                    description:
+                      "Hold while a pending dependency message's Match Key equals the literal Match Value",
+                    action: "Match a literal value",
+                  },
+                  {
+                    name: "Derived From This Message",
+                    value: "valueFrom",
+                    description:
+                      "Hold while a pending dependency message's Match Key equals a value derived from this message (Match Value From)",
+                    action: "Match a derived value",
+                  },
+                ],
+                description:
+                  "How the value compared against Match Key is obtained. Only used when Match Key is set.",
+              },
+              {
+                displayName: "Match Value",
+                name: "matchValue",
+                type: "json",
+                default: null,
+                description:
+                  "Literal JSON value to match (any JSON; `null` allowed). Only used in 'Equals Match Value' mode.",
+              },
+              {
+                displayName: "Match Value From",
+                name: "matchValueFrom",
+                type: "string",
+                default: "",
+                description:
+                  "Path on this message to derive the match value from, e.g. `id` or `data.<key>`. Only used in 'Derived From This Message' mode.",
+              },
+              {
+                displayName: "Wait Timeout (Ms)",
+                name: "timeoutMs",
+                type: "number",
+                default: 0,
+                description:
+                  "Release a gated message after this many milliseconds even if a dependency still holds it. 0 uses the server default (which itself defaults to waiting forever). Minimum 100 when set.",
+              },
+            ],
+          },
+        ],
+      },
+      {
         displayName: "Options",
         name: "options",
         type: "collection",
@@ -230,78 +322,6 @@ export class TheMqTrigger implements INodeType {
             description:
               "At most this many messages being processed at the same time (RabbitMQ prefetch). Further messages wait in the queue until one is acknowledged.",
           },
-          {
-            displayName: "Wait for Queues",
-            name: "waitForQueues",
-            type: "string",
-            default: "",
-            placeholder: "queue-a, queue-b",
-            description:
-              "Withhold each message until these queues release it. The broker checks atomically at delivery time (no polling) and keeps gated messages unleased; later messages whose dependencies are clear are delivered meanwhile. Comma-separated; leave empty to disable. Requires TheMQ 3.4.0+.",
-          },
-          {
-            displayName: "Match Key",
-            name: "waitForQueuesMatchKey",
-            type: "string",
-            default: "",
-            description:
-              "Optional. Hold while a listed queue has a pending message whose `data` value at this key/path equals the matched value (see Match Mode). The key is inside the dependency message's data — e.g. `parentId`, without a `data.` prefix. Leave empty for same-id matching.",
-          },
-          {
-            displayName: "Match Mode",
-            name: "waitForQueuesMatchMode",
-            type: "options",
-            default: "messageId",
-            options: [
-              {
-                name: "Equals This Message's ID",
-                value: "messageId",
-                description:
-                  "Hold while a pending dependency message's Match Key equals this message's own ID (many dependency messages can point back to one message)",
-                action: "Match this message's ID",
-              },
-              {
-                name: "Equals Match Value",
-                value: "literal",
-                description:
-                  "Hold while a pending dependency message's Match Key equals the literal Match Value",
-                action: "Match a literal value",
-              },
-              {
-                name: "Derived From This Message",
-                value: "valueFrom",
-                description:
-                  "Hold while a pending dependency message's Match Key equals a value derived from this message (Match Value From)",
-                action: "Match a derived value",
-              },
-            ],
-            description:
-              "How the value compared against Match Key is obtained. Only used when Match Key is set.",
-          },
-          {
-            displayName: "Match Value",
-            name: "waitForQueuesMatchValue",
-            type: "json",
-            default: null,
-            description:
-              "Literal JSON value to match (any JSON; `null` allowed). Only used in 'Equals Match Value' mode.",
-          },
-          {
-            displayName: "Match Value From",
-            name: "waitForQueuesMatchValueFrom",
-            type: "string",
-            default: "",
-            description:
-              "Path on this message to derive the match value from, e.g. `id` or `data.<key>`. Only used in 'Derived From This Message' mode.",
-          },
-          {
-            displayName: "Wait for Queues Timeout (Ms)",
-            name: "waitForQueuesTimeoutMs",
-            type: "number",
-            default: 0,
-            description:
-              "Release a dependency-gated message after this many milliseconds; leave unset to use the server default, 0 waits forever. Minimum 100 when set.",
-          },
         ],
       },
       {
@@ -347,10 +367,32 @@ export class TheMqTrigger implements INodeType {
     // manual-ack semantics).
     const prefetch = acknowledgeMode === "immediately" ? IMMEDIATE_PREFETCH : maxConcurrent;
 
+    // Wait settings live in the grouped Wait for Queues setting. The
+    // pre-grouping Options fields are still read when it is absent, so
+    // workflows saved before the grouping keep working unchanged.
+    const waitSettings = asJson(this.getNodeParameter("waitForQueues", {}));
+    const waitEntry = asJson(waitSettings["waitForQueues"]);
+    const fromWaitSetting = Object.keys(waitEntry).length > 0;
+    const waitQueuesRaw = fromWaitSetting ? waitEntry["queues"] : options.waitForQueues;
+    const waitMatchKeyRaw = fromWaitSetting ? waitEntry["matchKey"] : options.waitForQueuesMatchKey;
+    const waitMatchModeRaw = fromWaitSetting
+      ? waitEntry["matchMode"]
+      : options.waitForQueuesMatchMode;
+    const waitMatchValueRaw = fromWaitSetting
+      ? waitEntry["matchValue"]
+      : options.waitForQueuesMatchValue;
+    const waitMatchValueFromRaw = fromWaitSetting
+      ? waitEntry["matchValueFrom"]
+      : options.waitForQueuesMatchValueFrom;
+    const waitTimeoutRaw: unknown = fromWaitSetting
+      ? waitEntry["timeoutMs"]
+      : options.waitForQueuesTimeoutMs;
+    const trimmed = (value: unknown): string => (typeof value === "string" ? value.trim() : "");
+
     // Dependency gate: the broker withholds a message until these queues
-    // no longer contain the same id. The check runs inside the atomic
-    // consume script, so the message is never leased while it waits.
-    const waitForQueueNames = parseQueueNames(options.waitForQueues);
+    // release it. The check runs inside the atomic consume script at
+    // delivery time, so the message is never leased while it waits.
+    const waitForQueueNames = parseQueueNames(waitQueuesRaw);
     if (waitForQueueNames.length > 20) {
       throw new NodeOperationError(this.getNode(), "Wait for Queues accepts at most 20 queues.");
     }
@@ -368,13 +410,16 @@ export class TheMqTrigger implements INodeType {
     // message), a literal, or a value derived from this message.
     // Workflows saved before Match Mode existed derive the mode from
     // which legacy field they carry.
-    const matchKey = (options.waitForQueuesMatchKey ?? "").trim();
-    const matchValueFrom = (options.waitForQueuesMatchValueFrom ?? "").trim();
-    const matchModeParam = (options.waitForQueuesMatchMode ?? "").trim();
-    const matchValue = options.waitForQueuesMatchValue;
-    // An emptied JSON field surfaces as ""; it must not read as a set
-    // literal value (and must not trip the exclusivity check).
-    const hasLiteralValue = matchValue !== undefined && matchValue !== "";
+    const matchKey = trimmed(waitMatchKeyRaw);
+    const matchValueFrom = trimmed(waitMatchValueFromRaw);
+    const matchModeParam = trimmed(waitMatchModeRaw);
+    const matchValue = waitMatchValueRaw;
+    // An emptied JSON field surfaces as "", and the grouped setting
+    // materializes the untouched Match Value default as null; neither
+    // may read as a set literal value (nor trip exclusivity). Matching
+    // an explicit JSON null remains possible in literal mode, whose
+    // acceptance check below only requires the field to be present.
+    const hasLiteralValue = matchValue !== undefined && matchValue !== "" && matchValue !== null;
     if (
       matchModeParam !== "" &&
       matchModeParam !== "messageId" &&
@@ -436,7 +481,7 @@ export class TheMqTrigger implements INodeType {
         match["valueFrom"] = matchValueFrom;
         matchUsesValueFrom = true;
       } else {
-        if (!hasLiteralValue) {
+        if (matchValue === undefined || matchValue === "") {
           throw new NodeOperationError(
             this.getNode(),
             "Match Value is required in 'Equals Match Value' mode.",
@@ -446,7 +491,10 @@ export class TheMqTrigger implements INodeType {
       }
       waitForQueues = waitForQueueNames.map((q) => ({ queue: q, match }));
     }
-    const waitForQueuesTimeoutMs = options.waitForQueuesTimeoutMs;
+    // The grouped setting always carries a timeout value (default 0);
+    // 0 means "use the server default", so it is never sent explicitly.
+    const waitForQueuesTimeoutMs =
+      waitTimeoutRaw === 0 ? undefined : (waitTimeoutRaw as number | undefined);
     if (
       waitForQueuesTimeoutMs !== undefined &&
       (!Number.isInteger(waitForQueuesTimeoutMs) ||
