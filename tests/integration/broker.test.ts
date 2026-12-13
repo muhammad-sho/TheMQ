@@ -682,6 +682,21 @@ describe("broker delete + TTL", () => {
     expect(inspected.state).toBe("delayed");
   });
 
+  it("availableAt is exactly now + ttlMs (milliseconds, never scaled)", async () => {
+    const before = Date.now();
+    const published = await system.broker.publish(
+      "q",
+      { message: "hello" },
+      { id: "msg_ttl_exact", ttlMs: 10_000 },
+    );
+    const after = Date.now();
+    expect(published.state).toBe("delayed");
+    expect(published.availableAt).toBeGreaterThanOrEqual(before + 10_000);
+    expect(published.availableAt).toBeLessThanOrEqual(after + 10_000);
+    const stored = await system.broker.getMessage("q", "msg_ttl_exact");
+    expect(stored.availableAt).toBe(published.availableAt);
+  });
+
   it("a TTL of zero makes a delayed message immediately available", async () => {
     const published = await system.broker.publish(
       "q",
