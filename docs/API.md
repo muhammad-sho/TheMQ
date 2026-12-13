@@ -80,7 +80,7 @@ so clients can detect support instead of probing errors:
 ```json
 {
   "service": "themq",
-  "version": "3.9.0",
+  "version": "3.9.1",
   "capabilities": {
     "waitForQueues": true,
     "waitForQueuesMatch": true,
@@ -229,13 +229,16 @@ publish first).
   consumer's outstanding leases; a consumer at its cap receives zero
   messages until it settles some.
 - `waitForQueues` (optional array, max 20) — hold a message while any
-  listed dependency is still pending. The dependency check runs inside
-  the atomic consume script, so a gated message is never leased; it is
-  delivered once every dependency releases. The consumer's own queue is
-  ignored/rejected. FIFO applies: a gated head message also holds back
-  newer messages in the same queue.
+  listed dependency is still pending **for that message**. The
+  dependency check runs inside the atomic consume script, so a gated
+  message is never leased; it is delivered once its own dependencies
+  release and it is ready. Gating is per message: a gated message waits
+  in place (waiting messages keep their relative order) while later
+  messages whose dependencies are clear are delivered — a gated head
+  never starves the queue behind it. The consumer's own queue is
+  ignored/rejected.
   Each entry is either a **string queue name** (hold while `Q` contains a
-  message with the same id; current behavior) or an **object**:
+  message with the same id) or an **object**:
   ```json
   { "queue": "Q", "match": { "key": "K", "value": "V" } }
   ```
@@ -253,14 +256,18 @@ publish first).
   remains. A merely delivered message is still pending; only
   **ack/delete** (processed) releases; a requeued/redelivered `Q`
   message keeps holding. `Q.id` need not match source id when `match`
-  is used. `waitForQueuesTimeoutMs`, self-queue rejection, FIFO, and
-  timeout behavior are unchanged.
+  is used. The many-to-one form — many `Q` messages pointing back at one
+  source — is `match: {"key": "<K>", "valueFrom": "id"}` with each `Q`
+  message carrying the source id at `data.<K>`; the source then waits
+  for all of them. `waitForQueuesTimeoutMs` and self-queue rejection
+  behave as before.
 - `waitForQueuesTimeoutMs` (optional; 0/omitted = wait forever) — release
   a gated message after this many ms even if a dependency still holds
   it. The message is then delivered with `dependencyTimedOut: true`.
   Breaks accidental cyclic/absent dependencies. (`DEFAULT_WAIT_FOR_QUEUES_TIMEOUT_MS`
   sets the server default.)
-- Competing consumers each get different messages; delivery is FIFO.
+- Competing consumers each get different messages; delivery is FIFO
+  (gated messages aside — see `waitForQueues` above).
 
 Due delayed messages are promoted and expired leases reclaimed inline, so
 a consume call never depends on background timing.

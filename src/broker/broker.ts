@@ -128,7 +128,8 @@ export interface ConsumeOptions {
    * A plain name holds while `Q` has the same message id; `{queue,match?}`
    * can match a JSON value inside `Q.data`. Missing/acked/deleted copies
    * release; ready, delayed, and leased pending copies keep it (never
-   * leased while waiting). Checked atomically at delivery time.
+   * leased while waiting). Checked atomically at delivery time, per
+   * message: later ungated messages deliver while a gated one waits.
    */
   waitForQueues?: WaitForQueuesEntry[] | undefined;
   /**

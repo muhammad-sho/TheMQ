@@ -554,6 +554,40 @@ describe("persistent consumers (WebSocket subscribe)", () => {
     ws.close();
   });
 
+  it("withholds a match-gated message and pushes it when matching dependencies are acked", async () => {
+    await declareQueue("mx");
+    await declareQueue("my");
+    await system.broker.publish("my", { parentId: "X1", step: 1 }, { id: "y1" });
+    await system.broker.publish("my", { parentId: "X1", step: 2 }, { id: "y2" });
+    await system.broker.publish("my", { parentId: "OTHER" }, { id: "y3" });
+    await system.broker.publish("mx", { v: 1 }, { id: "X1" });
+
+    const { ws, nextFrame } = openConsumer(base, "mx");
+    await waitOpen(ws);
+    ws.send(
+      JSON.stringify({
+        action: "hello",
+        consumerId: "c-match",
+        prefetch: 5,
+        waitForQueues: [{ queue: "my", match: { key: "parentId", valueFrom: "id" } }],
+      }),
+    );
+    await expect(nextFrame()).resolves.toMatchObject({ type: "ready", queue: "mx" });
+    await expect(nextFrame(400)).rejects.toThrow("Timed out waiting for server frame");
+
+    // Acking one of the two matching dependencies must not release X1.
+    await system.broker.consume("my", { consumerId: "cy", count: 10 });
+    await system.broker.ack("my", "y1");
+    await expect(nextFrame(400)).rejects.toThrow("Timed out waiting for server frame");
+
+    // The last matching ack pushes X1 with no further X traffic.
+    await system.broker.ack("my", "y2");
+    await expect(nextFrame()).resolves.toMatchObject({ type: "message", id: "X1", queue: "mx" });
+    ws.send(JSON.stringify({ action: "ack", id: "X1" }));
+    await expect(nextFrame()).resolves.toMatchObject({ type: "acked", id: "X1" });
+    ws.close();
+  });
+
   it("releases a gated message when the dependency queue is deleted", async () => {
     await declareQueue("primary");
     await declareQueue("fallback");

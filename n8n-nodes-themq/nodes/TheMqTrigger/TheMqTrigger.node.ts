@@ -38,9 +38,11 @@ interface TriggerOptions {
   waitForQueues?: string;
   /** Optional dynamic match applied to every selected dependency queue. */
   waitForQueuesMatchKey?: string;
-  /** Literal JSON value to match (mutually exclusive with valueFrom). */
+  /** How the matched value is obtained; absent derives from the legacy fields. */
+  waitForQueuesMatchMode?: string;
+  /** Literal JSON value to match (mode `literal`). */
   waitForQueuesMatchValue?: unknown;
-  /** Derive match value from source message, e.g. `id` or `data.<key>`. */
+  /** Derive match value from source message, e.g. `id` or `data.<key>` (mode `valueFrom`). */
   waitForQueuesMatchValueFrom?: string;
   /** Release a dependency-gated message after this many ms (0 = wait forever). */
   waitForQueuesTimeoutMs?: number;
@@ -235,7 +237,7 @@ export class TheMqTrigger implements INodeType {
             default: "",
             placeholder: "queue-a, queue-b",
             description:
-              "TheMQ withholds a message until these queues no longer contain a message with the same ID. The broker checks atomically at delivery time (no polling) and keeps the message unleased while it waits. Comma-separated; leave empty to disable. Requires TheMQ 3.4.0+.",
+              "Withhold each message until these queues release it. The broker checks atomically at delivery time (no polling) and keeps gated messages unleased; later messages whose dependencies are clear are delivered meanwhile. Comma-separated; leave empty to disable. Requires TheMQ 3.4.0+.",
           },
           {
             displayName: "Match Key",
@@ -243,7 +245,38 @@ export class TheMqTrigger implements INodeType {
             type: "string",
             default: "",
             description:
-              "Optional. Hold while any listed queue has a pending message whose `data` key/path equals Match Value. Not message id. Top-level key or JSON path. Leave empty for same-id matching.",
+              "Optional. Hold while a listed queue has a pending message whose `data` value at this key/path equals the matched value (see Match Mode). The key is inside the dependency message's data — e.g. `parentId`, without a `data.` prefix. Leave empty for same-id matching.",
+          },
+          {
+            displayName: "Match Mode",
+            name: "waitForQueuesMatchMode",
+            type: "options",
+            default: "messageId",
+            options: [
+              {
+                name: "Equals This Message's ID",
+                value: "messageId",
+                description:
+                  "Hold while a pending dependency message's Match Key equals this message's own ID (many dependency messages can point back to one message)",
+                action: "Match this message's ID",
+              },
+              {
+                name: "Equals Match Value",
+                value: "literal",
+                description:
+                  "Hold while a pending dependency message's Match Key equals the literal Match Value",
+                action: "Match a literal value",
+              },
+              {
+                name: "Derived From This Message",
+                value: "valueFrom",
+                description:
+                  "Hold while a pending dependency message's Match Key equals a value derived from this message (Match Value From)",
+                action: "Match a derived value",
+              },
+            ],
+            description:
+              "How the value compared against Match Key is obtained. Only used when Match Key is set.",
           },
           {
             displayName: "Match Value",
@@ -251,7 +284,7 @@ export class TheMqTrigger implements INodeType {
             type: "json",
             default: null,
             description:
-              "Literal JSON value to match (any JSON; `null` allowed). Mutually exclusive with Match Value From.",
+              "Literal JSON value to match (any JSON; `null` allowed). Only used in 'Equals Match Value' mode.",
           },
           {
             displayName: "Match Value From",
@@ -259,7 +292,7 @@ export class TheMqTrigger implements INodeType {
             type: "string",
             default: "",
             description:
-              "Derive value from the source message instead of a literal, e.g. `id` or `data.<key>`. Mutually exclusive with Match Value.",
+              "Path on this message to derive the match value from, e.g. `id` or `data.<key>`. Only used in 'Derived From This Message' mode.",
           },
           {
             displayName: "Wait for Queues Timeout (Ms)",
@@ -329,28 +362,87 @@ export class TheMqTrigger implements INodeType {
     }
 
     // Optional dynamic match applied to every selected dependency queue.
-    // String comma-separated names stay backward compatible; with a match
-    // key, entries become `{queue, match}` objects. `value` + `valueFrom`
-    // are mutually exclusive.
+    // With a match key, entries become `{queue, match}` objects whose
+    // match value is chosen by Match Mode: this message's own id (the
+    // common case — many dependency messages point back to one source
+    // message), a literal, or a value derived from this message.
+    // Workflows saved before Match Mode existed derive the mode from
+    // which legacy field they carry.
     const matchKey = (options.waitForQueuesMatchKey ?? "").trim();
     const matchValueFrom = (options.waitForQueuesMatchValueFrom ?? "").trim();
-    if (matchValueFrom !== "" && matchKey === "") {
-      throw new NodeOperationError(this.getNode(), "Match Value From requires Match Key.");
+    const matchModeParam = (options.waitForQueuesMatchMode ?? "").trim();
+    const matchValue = options.waitForQueuesMatchValue;
+    // An emptied JSON field surfaces as ""; it must not read as a set
+    // literal value (and must not trip the exclusivity check).
+    const hasLiteralValue = matchValue !== undefined && matchValue !== "";
+    if (
+      matchModeParam !== "" &&
+      matchModeParam !== "messageId" &&
+      matchModeParam !== "literal" &&
+      matchModeParam !== "valueFrom"
+    ) {
+      throw new NodeOperationError(this.getNode(), `Unknown Match Mode "${matchModeParam}".`);
+    }
+    // Match settings without a key can never take effect; fail loudly
+    // instead of silently degrading to same-id matching. The default
+    // `messageId` mode alone is harmless without a key.
+    if (
+      matchKey === "" &&
+      (matchValueFrom !== "" ||
+        hasLiteralValue ||
+        matchModeParam === "literal" ||
+        matchModeParam === "valueFrom")
+    ) {
+      throw new NodeOperationError(
+        this.getNode(),
+        "Match Key is required when a match mode or value is set.",
+      );
     }
     let waitForQueues: Array<string | { queue: string; match?: unknown }> = waitForQueueNames;
+    let matchUsesValueFrom = false;
     if (matchKey !== "") {
-      const matchValue = options.waitForQueuesMatchValue;
+      if (waitForQueueNames.length === 0) {
+        throw new NodeOperationError(
+          this.getNode(),
+          "Match Key requires Wait for Queues: list at least one queue to wait for.",
+        );
+      }
+      let matchMode: "messageId" | "literal" | "valueFrom";
+      if (matchModeParam !== "") {
+        matchMode = matchModeParam;
+      } else if (matchValueFrom !== "" && hasLiteralValue) {
+        throw new NodeOperationError(
+          this.getNode(),
+          "Match Value and Match Value From are mutually exclusive.",
+        );
+      } else if (matchValueFrom !== "") {
+        matchMode = "valueFrom";
+      } else if (hasLiteralValue) {
+        matchMode = "literal";
+      } else {
+        matchMode = "messageId";
+      }
       const match: Record<string, unknown> = { key: matchKey };
-      if (matchValueFrom !== "") {
-        if (matchValue !== undefined && matchValue !== null) {
+      if (matchMode === "messageId") {
+        match["valueFrom"] = "id";
+        matchUsesValueFrom = true;
+      } else if (matchMode === "valueFrom") {
+        if (matchValueFrom === "") {
           throw new NodeOperationError(
             this.getNode(),
-            "Match Value and Match Value From are mutually exclusive.",
+            "Match Value From is required in 'Derived From This Message' mode.",
           );
         }
         match["valueFrom"] = matchValueFrom;
+        matchUsesValueFrom = true;
       } else {
-        match["value"] = matchValue === undefined ? null : matchValue;
+        if (!hasLiteralValue) {
+          throw new NodeOperationError(
+            this.getNode(),
+            "Match Value is required in 'Equals Match Value' mode.",
+          );
+        }
+        match["value"] = matchValue;
       }
       waitForQueues = waitForQueueNames.map((q) => ({ queue: q, match }));
     }
@@ -409,7 +501,7 @@ export class TheMqTrigger implements INodeType {
             "Wait for Queues Match Key requires a TheMQ server with `waitForQueuesMatch` support.",
           );
         }
-        if (matchValueFrom !== "" && caps?.capabilities?.waitForQueuesMatchValueFrom !== true) {
+        if (matchUsesValueFrom && caps?.capabilities?.waitForQueuesMatchValueFrom !== true) {
           throw new NodeOperationError(
             this.getNode(),
             "Wait for Queues Match Value From requires a TheMQ server with `waitForQueuesMatchValueFrom` support.",

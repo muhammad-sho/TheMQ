@@ -816,28 +816,32 @@ describe("broker dependency gate", () => {
     ).toEqual(["shared"]);
   });
 
-  it("keeps FIFO: a blocked head holds later messages back", async () => {
-    await system.broker.publish("primary", { n: 1 }, { id: "blocked" });
+  it("gates per message: later ungated messages deliver while gated ones wait in order", async () => {
+    await system.broker.publish("primary", { n: 1 }, { id: "blocked-1" });
     await system.broker.publish("primary", { n: 2 }, { id: "free" });
-    await system.broker.publish("fallback", { n: 1 }, { id: "blocked" });
+    await system.broker.publish("primary", { n: 3 }, { id: "blocked-2" });
+    await system.broker.publish("fallback", { n: 1 }, { id: "blocked-1" });
+    await system.broker.publish("fallback", { n: 3 }, { id: "blocked-2" });
 
-    const held = await system.broker.consume("primary", {
+    const first = await system.broker.consume("primary", {
       consumerId: "c1",
       count: 10,
       waitForQueues: ["fallback"],
     });
-    expect(held.messages).toEqual([]);
+    expect(first.messages.map((m) => m.id)).toEqual(["free"]);
+    // Gated messages are still waiting, unleased and in publish order.
+    expect(await system.broker.getQueue("primary")).toMatchObject({ ready: 2, unacked: 1 });
 
-    const [leased] = (await system.broker.consume("fallback", { consumerId: "c2" })).messages;
-    expect(leased?.id).toBe("blocked");
-    await system.broker.ack("fallback", "blocked");
+    await system.broker.consume("fallback", { consumerId: "c2", count: 10 });
+    await system.broker.ack("fallback", "blocked-1");
+    await system.broker.ack("fallback", "blocked-2");
 
     const delivered = await system.broker.consume("primary", {
       consumerId: "c1",
       count: 10,
       waitForQueues: ["fallback"],
     });
-    expect(delivered.messages.map((m) => m.id)).toEqual(["blocked", "free"]);
+    expect(delivered.messages.map((m) => m.id)).toEqual(["blocked-1", "blocked-2"]);
   });
 
   it("never blocks on the consumer's own queue", async () => {

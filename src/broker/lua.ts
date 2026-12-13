@@ -524,12 +524,15 @@ return {'OK', state, upserted, createdAt, 0, '', '', ''}
  *        depReady, depDelayed, depUnacked] * depCount
  * Returns {'NOT_FOUND'} | {'OK', delivered, outstanding, id, data, deliveries, timedOut, ...}.
  *
- * A candidate whose id still exists in any dependency queue is put back
- * at the head of the ready list and delivery stops, preserving FIFO. The
- * message is never leased while it waits, so it does not consume prefetch
- * capacity and cannot expire. `depTimeoutMs` optionally releases the gate
- * (with timedOut=1) so a missing/cyclic dependency can never wedge the
- * queue forever.
+ * Gating is per message: a candidate whose dependency is still pending
+ * is stashed and pushed back at the head (relative order preserved)
+ * while later ungated candidates are delivered, so one gated message
+ * never starves the queue behind it. The scan is bounded (at least
+ * `allowed`, at most max(allowed, maxScan) candidates) like every other
+ * consume scan. A gated message is never leased while it waits, so it
+ * does not consume prefetch capacity and cannot expire. `depTimeoutMs`
+ * optionally releases the gate (with timedOut=1) so a missing/cyclic
+ * dependency can never wedge a message forever.
  *
  * When `hasMatch` is set for a dependency, instead of same-id `EXISTS`,
  * any pending (ready/delayed/unacked) message in that queue whose
@@ -581,11 +584,16 @@ end
 local delivered = 0
 local depMatchCache = {}
 local out = {'OK', 0, 0}
-for i = 1, allowed do
+local stashed = {}
+local candidateBound = allowed
+if depCount > 0 and scan > candidateBound then candidateBound = scan end
+local examined = 0
+while delivered < allowed and examined < candidateBound do
   local id = redis.call('LPOP', KEYS[3])
   if not id then
     break
   end
+  examined = examined + 1
   local m = ARGV[8] .. id
   if redis.call('EXISTS', m) == 1 and redis.call('HGET', m, 'state') == 'ready' then
     local sourceOk, sourceData = json_decode_safe(redis.call('HGET', m, 'data'))
@@ -635,6 +643,7 @@ for i = 1, allowed do
       if blocked then break end
     end
     local timedOut = 0
+    local deliver = true
     if blocked then
       local since = tonumber(redis.call('HGET', m, 'waitSince')) or 0
       if since == 0 then
@@ -645,26 +654,32 @@ for i = 1, allowed do
         timedOut = 1
         redis.call('HSET', m, 'waitSince', 0)
       else
-        -- Keep the oldest message first and stop: a dependency may only
-        -- clear asynchronously, and skipping would break FIFO delivery.
-        redis.call('LPUSH', KEYS[3], id)
-        break
+        -- Per-message gate: stash it and keep scanning. Stashed ids go
+        -- back at the head in their original relative order below, so
+        -- later ungated messages deliver without reordering waiters.
+        deliver = false
+        table.insert(stashed, id)
       end
     else
       redis.call('HSET', m, 'waitSince', 0)
     end
-    local deliveries = redis.call('HINCRBY', m, 'deliveries', 1)
-    redis.call('HSET', m, 'state', 'unacked', 'consumer', ARGV[2],
-      'visibleAt', visibleAt, 'updatedAt', now, 'executionId', '')
-    redis.call('ZADD', KEYS[5], deadline, id)
-    redis.call('SADD', KEYS[7], id)
-    delivered = delivered + 1
-    local data = redis.call('HGET', m, 'data')
-    table.insert(out, id)
-    table.insert(out, data)
-    table.insert(out, deliveries)
-    table.insert(out, timedOut)
+    if deliver then
+      local deliveries = redis.call('HINCRBY', m, 'deliveries', 1)
+      redis.call('HSET', m, 'state', 'unacked', 'consumer', ARGV[2],
+        'visibleAt', visibleAt, 'updatedAt', now, 'executionId', '')
+      redis.call('ZADD', KEYS[5], deadline, id)
+      redis.call('SADD', KEYS[7], id)
+      delivered = delivered + 1
+      local data = redis.call('HGET', m, 'data')
+      table.insert(out, id)
+      table.insert(out, data)
+      table.insert(out, deliveries)
+      table.insert(out, timedOut)
+    end
   end
+end
+for i = #stashed, 1, -1 do
+  redis.call('LPUSH', KEYS[3], stashed[i])
 end
 redis.call('HINCRBY', KEYS[2], 'delivered', delivered)
 out[2] = delivered

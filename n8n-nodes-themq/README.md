@@ -77,12 +77,12 @@ every message starts an execution immediately. There is no polling interval;
 deactivating the workflow closes the connection and pending messages are
 requeued for redelivery.
 
-| Setting                       | What it does                                                         |
-| ----------------------------- | -------------------------------------------------------------------- |
-| **Queue**                     | The queue to listen to. Declared automatically if it does not exist. |
-| **Acknowledge**               | When messages are acknowledged (see the modes below).                |
-| **Max Concurrent Executions** | How many messages this trigger holds at once (default `1`).          |
-| **Wait for Queues**           | Queues that must release the same message ID first (optional).       |
+| Setting                       | What it does                                                                 |
+| ----------------------------- | ---------------------------------------------------------------------------- |
+| **Queue**                     | The queue to listen to. Declared automatically if it does not exist.         |
+| **Acknowledge**               | When messages are acknowledged (see the modes below).                        |
+| **Max Concurrent Executions** | How many messages this trigger holds at once (default `1`).                  |
+| **Wait for Queues**           | Queues that must release this message first (same ID, or matching data key). |
 
 ### Acknowledge modes
 
@@ -127,54 +127,74 @@ the limit when your workflow can safely run in parallel.
 
 ### Wait for Queues
 
-Use this when several queues can hold the same message ID but only one queue
-should process it at a time.
+Use this when a message on this queue must wait for work in other
+queues before it is processed — each message is gated individually, by
+its own dependencies.
 
 Set **Wait for Queues** to one or more comma-separated queue names. The
-TheMQ broker checks those queues before it hands the message to the trigger.
-**Match Key** / **Match Value** / **Match Value From** choose what counts as
-pending (see below).
+TheMQ broker checks those queues before it hands the message to the
+trigger:
 
-- If the ID is **missing** or **acknowledged** there, the message is delivered
-  immediately.
-- If the ID is **waiting**, **delayed**, or **leased** there, the broker keeps
-  the message in the ready list and delivers it once every listed queue
-  releases it. The check runs inside the broker's atomic consume step, so
-  there is no client polling and no busy waiting.
-- While it waits, the message is **not leased**, so it does not occupy a
-  **Max Concurrent Executions** slot and cannot expire.
+- With no **Match Key**, a queue holds the message while it has a
+  pending copy with the **same message ID**. Missing or acknowledged
+  there → delivered immediately.
+- Waiting, **delayed**, or **leased** dependencies keep holding; only
+  **ack/delete** (processed) releases. A merely delivered (leased) or
+  requeued dependency message still holds.
+- The check runs inside the broker's atomic consume step, so there is
+  no client polling and no busy waiting. While it waits, the message is
+  **not leased**: it occupies no **Max Concurrent Executions** slot and
+  cannot expire.
+- Gating is per message: a gated message waits in place (waiting
+  messages keep their relative order) while later messages whose
+  dependencies are clear are delivered. A gated head never starves the
+  queue behind it.
 
-Because delivery stays FIFO, a gated message at the head of the queue also
-holds back newer messages in that same queue until it can be delivered. Do not
-list the trigger's own queue, and do not make two triggers wait on each other
-— that deadlocks both.
+Do not list the trigger's own queue, and do not make two triggers wait
+on each other — that deadlocks both (unless a timeout is set).
 
-**Matching.** With empty **Match Key**, `Q` holds the message while it
-has a pending copy with the same id. With **Match Key** set, `Q` holds
-while any pending message's `data` key/path equals **Match Value**:
+**Matching.** With **Match Key** set, a queue holds the message while
+any pending message there has that key/path in its `data` equal to the
+matched value. The most common form needs no other field:
 
-- **Match Key** — arbitrary JSON key inside `Q.data`, not message id;
-  top-level key or JSON path.
-- **Match Value** — any literal JSON (string, number, boolean, `null`,
-  object, array). Mutually exclusive with **Match Value From**.
-- **Match Value From** — derive value from the source message, e.g. `id`
-  or `data.<key>`. Mutually exclusive with **Match Value**.
+- **Match Key** — key/path inside the dependency message's `data`
+  (e.g. `parentId`, without a `data.` prefix), not its message id.
+- **Match Mode** (default **Equals This Message's ID**) — the matched
+  value is this message's own ID: publish each dependency message with
+  `data.<Match Key>` set to the source message's ID, and the source
+  waits until all of them are acknowledged.
+- **Equals Match Value** — compare against the literal **Match Value**
+  (any JSON) instead.
+- **Derived From This Message** — derive the value from this message
+  via **Match Value From** (e.g. `id` or `data.<key>`).
 - **Wait for Queues Timeout (Ms)** — release a stuck gate after this many
   milliseconds; `0` waits forever.
 
 With a match key, the node sends `waitForQueues` object entries
 `{queue, match:{key, value}}` / `{queue, match:{key, valueFrom}}`;
-otherwise comma-separated queue names. Source id/data unchanged. FIFO,
-self-queue rejection, `laterMessageNode`, message id, `ifProcessing`,
+otherwise comma-separated queue names. Source id/data unchanged.
+Self-queue rejection, `laterMessageNode`, message id, `ifProcessing`,
 and `dependencyTimedOut` output are preserved.
 
 This option requires a TheMQ server with dependency-gate support
-(**3.4.0+**).
+(**3.4.0+**; match modes need `waitForQueuesMatch` support).
+
+**Same ID:**
 
 ```text
 Queue "primary"    message order-42  → waits for "fallback"
 Queue "fallback"   message order-42  → processes it, then acknowledges
 Queue "primary"    order-42 is released once "fallback" has no order-42
+```
+
+**Many dependency messages → one source** (Wait for Queues: `steps`,
+Match Key: `parentId`):
+
+```text
+Queue "steps"      step-1  {parentId: "order-42"}  → processes, acks
+Queue "steps"      step-2  {parentId: "order-42"}  → processes, acks
+Queue "primary"    order-42 is released once no pending "steps" message
+                   has parentId "order-42" (and order-42 itself is ready)
 ```
 
 ### Output item

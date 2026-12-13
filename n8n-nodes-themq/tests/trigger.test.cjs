@@ -271,6 +271,135 @@ test("waitForQueues match valueFrom is forwarded", async () => {
   }
 });
 
+test("match key alone defaults to matching this message's id", async () => {
+  const server = await startServer();
+  const emitted = [];
+  try {
+    const trigger = new TheMqTrigger();
+    const ctx = context(
+      `http://127.0.0.1:${server.port}`,
+      {
+        acknowledge: "immediately",
+        waitForQueues: "fallback",
+        waitForQueuesMatchKey: "parentId",
+      },
+      emitted,
+      "production",
+    );
+    const response = await trigger.trigger.call(ctx);
+    await new Promise((r) => setTimeout(r, 50));
+    await response.closeFunction();
+    assert.deepEqual(server.hellos[0].waitForQueues, [
+      { queue: "fallback", match: { key: "parentId", valueFrom: "id" } },
+    ]);
+  } finally {
+    server.wss.close();
+  }
+});
+
+test("explicit match modes select the match value source", async () => {
+  const cases = [
+    {
+      label: "messageId mode ignores stale literal/value fields",
+      options: {
+        waitForQueuesMatchKey: "parentId",
+        waitForQueuesMatchMode: "messageId",
+        waitForQueuesMatchValue: "stale",
+        waitForQueuesMatchValueFrom: "data.stale",
+      },
+      expected: { key: "parentId", valueFrom: "id" },
+    },
+    {
+      label: "literal mode uses Match Value",
+      options: {
+        waitForQueuesMatchKey: "k",
+        waitForQueuesMatchMode: "literal",
+        waitForQueuesMatchValue: 7,
+      },
+      expected: { key: "k", value: 7 },
+    },
+    {
+      label: "valueFrom mode uses Match Value From",
+      options: {
+        waitForQueuesMatchKey: "k",
+        waitForQueuesMatchMode: "valueFrom",
+        waitForQueuesMatchValueFrom: "data.ref",
+      },
+      expected: { key: "k", valueFrom: "data.ref" },
+    },
+  ];
+  for (const { label, options, expected } of cases) {
+    const server = await startServer();
+    const emitted = [];
+    try {
+      const trigger = new TheMqTrigger();
+      const ctx = context(
+        `http://127.0.0.1:${server.port}`,
+        { acknowledge: "immediately", waitForQueues: "fallback", ...options },
+        emitted,
+        "production",
+      );
+      const response = await trigger.trigger.call(ctx);
+      await new Promise((r) => setTimeout(r, 50));
+      await response.closeFunction();
+      assert.deepEqual(
+        server.hellos[0].waitForQueues,
+        [{ queue: "fallback", match: expected }],
+        label,
+      );
+    } finally {
+      server.wss.close();
+    }
+  }
+});
+
+test("match settings without a key or queues fail loudly instead of silently ungating", async () => {
+  const trigger = new TheMqTrigger();
+  const cases = [
+    {
+      options: { waitForQueuesMatchKey: "parentId" },
+      pattern: /Match Key requires Wait for Queues/,
+    },
+    {
+      options: { waitForQueues: "fallback", waitForQueuesMatchValueFrom: "id" },
+      pattern: /Match Key is required/,
+    },
+    {
+      options: {
+        waitForQueues: "fallback",
+        waitForQueuesMatchKey: "k",
+        waitForQueuesMatchMode: "literal",
+      },
+      pattern: /Match Value is required/,
+    },
+    {
+      options: {
+        waitForQueues: "fallback",
+        waitForQueuesMatchKey: "k",
+        waitForQueuesMatchMode: "valueFrom",
+      },
+      pattern: /Match Value From is required/,
+    },
+    {
+      options: {
+        waitForQueues: "fallback",
+        waitForQueuesMatchKey: "k",
+        waitForQueuesMatchMode: "bogus",
+      },
+      pattern: /Unknown Match Mode "bogus"/,
+    },
+  ];
+  for (const { options, pattern } of cases) {
+    const ctx = context(
+      "http://127.0.0.1:1",
+      { acknowledge: "immediately", ...options },
+      [],
+      "production",
+    );
+    await assert.rejects(trigger.trigger.call(ctx), pattern);
+  }
+});
+
 test("laterMessageNode acknowledges on a successful run", async () => {
   const server = await startServer();
   const emitted = [];

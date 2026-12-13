@@ -431,7 +431,15 @@ export function registerSubscribeRoutes(app: AppInstance, services: ApiServices)
         ...(result.data.consumerId !== undefined ? { consumerId: result.data.consumerId } : {}),
         ...(result.data.prefetch !== undefined ? { prefetch: result.data.prefetch } : {}),
         ...(result.data.waitForQueues !== undefined
-          ? { waitForQueues: [...new Set(result.data.waitForQueues)] }
+          ? {
+              // Dedupe by serialized entry: a Set of match objects would
+              // never collapse duplicates (distinct references).
+              waitForQueues: [
+                ...new Map(
+                  result.data.waitForQueues.map((entry) => [JSON.stringify(entry), entry]),
+                ).values(),
+              ],
+            }
           : {}),
         ...(result.data.waitForQueuesTimeoutMs !== undefined
           ? { waitForQueuesTimeoutMs: result.data.waitForQueuesTimeoutMs }

@@ -261,6 +261,58 @@ describe("waitForQueues dynamic data matching", () => {
     ).toEqual(["s2"]);
   });
 
+  it("valueFrom id: many Q messages pointing at one source hold it until all are done", async () => {
+    // Option 2 end-to-end: Q messages carry the source id in data.parentId.
+    await system.broker.publish("primary", { v: 1 }, { id: "order-42" });
+    await system.broker.publish("Q", { parentId: "order-42", step: 1 }, { id: "step-1" });
+    await system.broker.publish("Q", { parentId: "order-42", step: 2 }, { id: "step-2" });
+    await system.broker.publish("Q", { parentId: "order-99", step: 1 }, { id: "step-9" });
+    const entry = { queue: "Q", match: { key: "parentId", valueFrom: "id" } };
+    const consumePrimary = () =>
+      system.broker.consume("primary", { consumerId: "c", waitForQueues: [entry] });
+    expect((await consumePrimary()).messages).toEqual([]);
+
+    await system.broker.consume("Q", { consumerId: "w", count: 10 });
+    await system.broker.ack("Q", "step-1");
+    expect((await consumePrimary()).messages).toEqual([]); // step-2 still pending
+    await system.broker.ack("Q", "step-2");
+    expect((await consumePrimary()).messages.map((m) => m.id)).toEqual(["order-42"]);
+  });
+
+  it("gates per message: a ready source delivers while an earlier gated source waits", async () => {
+    await system.broker.publish("primary", { v: 2 }, { id: "order-2" });
+    await system.broker.publish("primary", { v: 1 }, { id: "order-1" });
+    await system.broker.publish("Q", { parentId: "order-2" }, { id: "step-x" });
+    const entry = { queue: "Q", match: { key: "parentId", valueFrom: "id" } };
+    const delivered = await system.broker.consume("primary", {
+      consumerId: "c",
+      count: 10,
+      waitForQueues: [entry],
+    });
+    expect(delivered.messages.map((m) => m.id)).toEqual(["order-1"]);
+    await system.broker.deleteMessage("Q", "step-x");
+    expect(
+      (
+        await system.broker.consume("primary", { consumerId: "c", waitForQueues: [entry] })
+      ).messages.map((m) => m.id),
+    ).toEqual(["order-2"]);
+  });
+
+  it("delivers a delayed source once due and ungated", async () => {
+    await system.broker.publish("primary", { v: 1 }, { id: "later", ttlMs: 120 });
+    const entry = { queue: "Q", match: { key: "parentId", valueFrom: "id" } };
+    expect(
+      (await system.broker.consume("primary", { consumerId: "c", waitForQueues: [entry] }))
+        .messages,
+    ).toEqual([]);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(
+      (
+        await system.broker.consume("primary", { consumerId: "c", waitForQueues: [entry] })
+      ).messages.map((m) => m.id),
+    ).toEqual(["later"]);
+  });
+
   it("matching does not change source id/data", async () => {
     await system.broker.publish("primary", { id: "x", k: 1 }, { id: "s" });
     await system.broker.publish("Q", { k: 1 }, { id: "other" });
