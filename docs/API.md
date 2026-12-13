@@ -235,8 +235,11 @@ publish first).
   release and it is ready. Gating is per message: a gated message waits
   in place (waiting messages keep their relative order) while later
   messages whose dependencies are clear are delivered — a gated head
-  never starves the queue behind it. The consumer's own queue is
-  ignored/rejected.
+  never starves the queue behind it. The check runs only when a message
+  is about to be delivered (never at publish or activation time): a
+  dependency queue that is empty or not yet declared releases
+  immediately, and a delayed source is first evaluated once due. The
+  consumer's own queue is ignored/rejected.
   Each entry is either a **string queue name** (hold while `Q` contains a
   message with the same id) or an **object**:
   ```json

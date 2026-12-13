@@ -585,27 +585,10 @@ export class TheMqTrigger implements INodeType {
       }
     };
 
-    // A missing dependency queue matches nothing and silently disables
-    // the gate; warn once at activation instead of failing open quietly.
-    for (const depQueue of waitForQueueNames) {
-      try {
-        await this.helpers.requestWithAuthentication.call(this, "theMqApi", {
-          method: "GET",
-          baseURL: baseUrl,
-          url: `/queues/${encodeURIComponent(depQueue)}`,
-          timeout: 10_000,
-          json: true,
-        });
-      } catch (error) {
-        const httpCode = (error as { httpCode?: unknown }).httpCode;
-        if (apiCodeOf(error) === "NOT_FOUND" || httpCode === "404" || httpCode === 404) {
-          log(
-            "warn",
-            `Wait for Queues dependency queue "${depQueue}" does not exist; the gate will not block until it does.`,
-          );
-        }
-      }
-    }
+    // No dependency probes at activation: the broker evaluates the gate
+    // only when a message is about to be delivered, and a missing or
+    // empty dependency queue simply releases it. Checking existence
+    // here would be a check before the message is even ready.
 
     const openSocket = async (): Promise<WebSocket> => {
       const candidate = new WebSocket(wsUrl, {

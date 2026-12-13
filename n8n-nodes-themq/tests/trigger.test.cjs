@@ -79,7 +79,9 @@ async function startServer() {
 }
 
 function context(baseUrl, options, emitted, mode = "manual") {
+  const httpCalls = [];
   return {
+    httpCalls,
     getNodeParameter: (name, _index, fallback) => {
       if (name === "queue") return "q";
       if (name === "options") return options;
@@ -105,13 +107,16 @@ function context(baseUrl, options, emitted, mode = "manual") {
     logger: { error: () => {}, warn: () => {} },
     helpers: {
       requestWithAuthentication: {
-        call: async () => ({
-          capabilities: {
-            waitForQueues: true,
-            waitForQueuesMatch: true,
-            waitForQueuesMatchValueFrom: true,
-          },
-        }),
+        call: async (_thisArg, _credential, request) => {
+          httpCalls.push({ method: request.method ?? "GET", url: request.url });
+          return {
+            capabilities: {
+              waitForQueues: true,
+              waitForQueuesMatch: true,
+              waitForQueuesMatchValueFrom: true,
+            },
+          };
+        },
       },
       createDeferredPromise: deferred,
     },
@@ -397,6 +402,37 @@ test("match settings without a key or queues fail loudly instead of silently ung
       "production",
     );
     await assert.rejects(trigger.trigger.call(ctx), pattern);
+  }
+});
+
+test("activation never probes dependency queues; the gate is evaluated at delivery", async () => {
+  const server = await startServer();
+  const emitted = [];
+  try {
+    const trigger = new TheMqTrigger();
+    const ctx = context(
+      `http://127.0.0.1:${server.port}`,
+      {
+        acknowledge: "immediately",
+        waitForQueues: "fallback, audit",
+        waitForQueuesMatchKey: "parentId",
+      },
+      emitted,
+      "production",
+    );
+    const response = await trigger.trigger.call(ctx);
+    await new Promise((r) => setTimeout(r, 50));
+    await response.closeFunction();
+    assert.ok(server.hellos[0], "hello received");
+    // Only the capabilities fetch and declaring the trigger's OWN queue
+    // may precede the hello — never a GET of a dependency queue.
+    assert.deepEqual(
+      ctx.httpCalls.filter((c) => c.method === "GET" && c.url.startsWith("/queues/")),
+      [],
+    );
+    assert.ok(ctx.httpCalls.some((c) => c.method === "PUT" && c.url === "/queues/q"));
+  } finally {
+    server.wss.close();
   }
 });
 

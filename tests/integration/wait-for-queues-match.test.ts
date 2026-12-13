@@ -313,6 +313,44 @@ describe("waitForQueues dynamic data matching", () => {
     ).toEqual(["later"]);
   });
 
+  it("missing or empty dependency queue releases immediately (match mode)", async () => {
+    const entry = { queue: "ghost", match: { key: "parentId", valueFrom: "id" } };
+    await system.broker.publish("primary", { v: 1 }, { id: "free-1" });
+    // "ghost" was never declared: nothing pending there, so no hold.
+    expect(
+      (
+        await system.broker.consume("primary", { consumerId: "c", waitForQueues: [entry] })
+      ).messages.map((m) => m.id),
+    ).toEqual(["free-1"]);
+
+    // Declared but empty behaves the same.
+    await system.broker.declareQueue("empty-dep");
+    await system.broker.publish("primary", { v: 2 }, { id: "free-2" });
+    expect(
+      (
+        await system.broker.consume("primary", {
+          consumerId: "c",
+          waitForQueues: [{ queue: "empty-dep", match: { key: "parentId", valueFrom: "id" } }],
+        })
+      ).messages.map((m) => m.id),
+    ).toEqual(["free-2"]);
+  });
+
+  it("gate is evaluated when a delayed source becomes due, not before", async () => {
+    await system.broker.publish("Q", { parentId: "later-gated" }, { id: "step-1" });
+    await system.broker.publish("primary", { v: 1 }, { id: "later-gated", ttlMs: 150 });
+    const entry = { queue: "Q", match: { key: "parentId", valueFrom: "id" } };
+    const consumePrimary = () =>
+      system.broker.consume("primary", { consumerId: "c", waitForQueues: [entry] });
+    // Not due yet: nothing to deliver, gate irrelevant.
+    expect((await consumePrimary()).messages).toEqual([]);
+    // Past due with the dependency still pending: held at delivery time.
+    await new Promise((resolve) => setTimeout(resolve, 220));
+    expect((await consumePrimary()).messages).toEqual([]);
+    await system.broker.deleteMessage("Q", "step-1");
+    expect((await consumePrimary()).messages.map((m) => m.id)).toEqual(["later-gated"]);
+  });
+
   it("matching does not change source id/data", async () => {
     await system.broker.publish("primary", { id: "x", k: 1 }, { id: "s" });
     await system.broker.publish("Q", { k: 1 }, { id: "other" });

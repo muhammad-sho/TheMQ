@@ -588,6 +588,29 @@ describe("persistent consumers (WebSocket subscribe)", () => {
     ws.close();
   });
 
+  it("delivers immediately when the match dependency queue does not exist", async () => {
+    await declareQueue("mx-free");
+    await system.broker.publish("mx-free", { v: 1 }, { id: "free-1" });
+    const { ws, nextFrame } = openConsumer(base, "mx-free");
+    await waitOpen(ws);
+    ws.send(
+      JSON.stringify({
+        action: "hello",
+        consumerId: "c-free",
+        prefetch: 5,
+        waitForQueues: [{ queue: "ghost-dep", match: { key: "parentId", valueFrom: "id" } }],
+      }),
+    );
+    await expect(nextFrame()).resolves.toMatchObject({ type: "ready", queue: "mx-free" });
+    // No dependency exists, so the very first delivery attempt releases.
+    await expect(nextFrame(3000)).resolves.toMatchObject({
+      type: "message",
+      id: "free-1",
+      queue: "mx-free",
+    });
+    ws.close();
+  });
+
   it("releases a gated message when the dependency queue is deleted", async () => {
     await declareQueue("primary");
     await declareQueue("fallback");

@@ -149,6 +149,11 @@ trigger:
   messages keep their relative order) while later messages whose
   dependencies are clear are delivered. A gated head never starves the
   queue behind it.
+- The gate is evaluated only when a message is about to be delivered —
+  never at publish or workflow-activation time. If a listed queue is
+  empty or does not exist (yet), nothing is pending there and the
+  message is delivered right away; a delayed message is first evaluated
+  once it becomes due.
 
 Do not list the trigger's own queue, and do not make two triggers wait
 on each other — that deadlocks both (unless a timeout is set).
